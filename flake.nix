@@ -18,6 +18,14 @@
           ./patches/0005-tailssh-default-path-from-init-environ.patch
           ./patches/0006-dns-noop-os-configurator-on-android.patch
         ];
+        # Nixpkgs disables the full upstream suite; make our targeted
+        # security regression tests mandatory for this module build.
+        doCheck = true;
+        checkPhase = ''
+          runHook preCheck
+          go test -count=1 -run '^TestMagiskAndroid' ./util/osuser
+          runHook postCheck
+        '';
         nativeBuildInputs = prev.nativeBuildInputs ++ [ pkgs.nukeReferences ];
         postInstall = "wrapProgram() { return; };" + prev.postInstall;
         postFixup = (prev.postFixup or "") + ''

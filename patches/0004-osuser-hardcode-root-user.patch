@@ -1,8 +1,9 @@
-osuser: restrict Android account lookup to root
+osuser: restrict Magisk Android account lookup to root
 
-Reject non-root names and UIDs without falling back to privileged accounts.
+Reject unsupported names and UIDs without falling back to privileged accounts.
 
 diff --git a/util/osuser/user.go b/util/osuser/user.go
+index fccaae4..8cd21c4 100644
 --- a/util/osuser/user.go
 +++ b/util/osuser/user.go
 @@ -10,6 +10,7 @@
@@ -13,76 +14,54 @@ diff --git a/util/osuser/user.go b/util/osuser/user.go
  	"os/exec"
  	"os/user"
  	"reflect"
-@@ -26,30 +27,52 @@
--// LookupByUIDWithShell is like os/user.LookupId but handles a few edge cases
--// like gokrazy and non-cgo lookups, and returns the user shell. The user shell
--// lookup is best-effort and may be empty.
--func LookupByUIDWithShell(uid string) (u *user.User, shell string, err error) {
+@@ -27,33 +28,67 @@
+ // like gokrazy and non-cgo lookups, and returns the user shell. The user shell
+ // lookup is best-effort and may be empty.
+ func LookupByUIDWithShell(uid string) (u *user.User, shell string, err error) {
 -	return lookup(uid, user.LookupId, true)
--}
--
--// LookupByUsernameWithShell is like os/user.Lookup but handles a few edge
--// cases like gokrazy and non-cgo lookups, and returns the user shell. The user
--// shell lookup is best-effort and may be empty.
--func LookupByUsernameWithShell(username string) (u *user.User, shell string, err error) {
--	return lookup(username, user.Lookup, true)
--}
--
--// LookupByUID is like os/user.LookupId but handles a few edge cases like
--// gokrazy and non-cgo lookups.
--func LookupByUID(uid string) (*user.User, error) {
--	u, _, err := lookup(uid, user.LookupId, false)
--	return u, err
--}
--
--// LookupByUsername is like os/user.Lookup but handles a few edge cases like
--// gokrazy and non-cgo lookups.
--func LookupByUsername(username string) (*user.User, error) {
--	u, _, err := lookup(username, user.Lookup, false)
--	return u, err
--}
--
--// lookupStd is either user.Lookup or user.LookupId.
--type lookupStd func(string) (*user.User, error)
-+// LookupByUIDWithShell is like os/user.LookupId but handles a few edge cases
-+// like gokrazy and non-cgo lookups, and returns the user shell. The user shell
-+// lookup is best-effort and may be empty.
-+func LookupByUIDWithShell(uid string) (u *user.User, shell string, err error) {
 +	return lookupAndroidOrStandard(uid, true, user.LookupId, true)
-+}
-+
-+// LookupByUsernameWithShell is like os/user.Lookup but handles a few edge
-+// cases like gokrazy and non-cgo lookups, and returns the user shell. The user
-+// shell lookup is best-effort and may be empty.
-+func LookupByUsernameWithShell(username string) (u *user.User, shell string, err error) {
+ }
+ 
+ // LookupByUsernameWithShell is like os/user.Lookup but handles a few edge
+ // cases like gokrazy and non-cgo lookups, and returns the user shell. The user
+ // shell lookup is best-effort and may be empty.
+ func LookupByUsernameWithShell(username string) (u *user.User, shell string, err error) {
+-	return lookup(username, user.Lookup, true)
 +	return lookupAndroidOrStandard(username, false, user.Lookup, true)
-+}
-+
-+// LookupByUID is like os/user.LookupId but handles a few edge cases like
-+// gokrazy and non-cgo lookups.
-+func LookupByUID(uid string) (*user.User, error) {
+ }
+ 
+ // LookupByUID is like os/user.LookupId but handles a few edge cases like
+ // gokrazy and non-cgo lookups.
+ func LookupByUID(uid string) (*user.User, error) {
+-	u, _, err := lookup(uid, user.LookupId, false)
 +	u, _, err := lookupAndroidOrStandard(uid, true, user.LookupId, false)
-+	return u, err
-+}
-+
-+// LookupByUsername is like os/user.Lookup but handles a few edge cases like
-+// gokrazy and non-cgo lookups.
-+func LookupByUsername(username string) (*user.User, error) {
+ 	return u, err
+ }
+ 
+ // LookupByUsername is like os/user.Lookup but handles a few edge cases like
+ // gokrazy and non-cgo lookups.
+ func LookupByUsername(username string) (*user.User, error) {
+-	u, _, err := lookup(username, user.Lookup, false)
 +	u, _, err := lookupAndroidOrStandard(username, false, user.Lookup, false)
-+	return u, err
-+}
-+
-+// lookupStd is either user.Lookup or user.LookupId.
-+type lookupStd func(string) (*user.User, error)
+ 	return u, err
+ }
+ 
+ // lookupStd is either user.Lookup or user.LookupId.
+ type lookupStd func(string) (*user.User, error)
+ 
++// magiskStateDir is the protected state directory used by the Android module.
++// The Linux-targeted binary cannot use runtime.GOOS to identify Android.
++var magiskStateDir = "/data/adb/tailscale"
 +
 +func lookupAndroidOrStandard(key string, byUID bool, std lookupStd, wantShell bool) (*user.User, string, error) {
-+	if _, err := os.Stat("/data/adb/tailscale"); err == nil {
++	if _, err := os.Stat(magiskStateDir); err == nil {
 +		return lookupAndroidRoot(key, byUID, wantShell)
 +	}
 +	return lookup(key, std, wantShell)
 +}
 +
 +func lookupAndroidRoot(key string, byUID, wantShell bool) (*user.User, string, error) {
++	// Keep name-based and UID-based lookups separate.
 +	if byUID {
 +		if key != "0" {
 +			return nil, "", fmt.Errorf("unsupported Android UID %q", key)
@@ -90,9 +69,95 @@ diff --git a/util/osuser/user.go b/util/osuser/user.go
 +	} else if key != "root" {
 +		return nil, "", user.UnknownUserError(key)
 +	}
++
 +	var shell string
 +	if wantShell {
 +		shell = "/system/bin/sh"
 +	}
-+	return &user.User{Uid: "0", Gid: "0", Username: "root", Name: "root", HomeDir: "/data/local/tmp"}, shell, nil
++	return &user.User{
++		Uid:      "0",
++		Gid:      "0",
++		Username: "root",
++		Name:     "root",
++		HomeDir:  "/data/local/tmp",
++	}, shell, nil
++}
++
+ var execGetent = func(ctx context.Context, args ...string) ([]byte, error) {
+ 	return exec.CommandContext(ctx, "getent", args...).Output()
+ }
+diff --git a/util/osuser/user_magisk_test.go b/util/osuser/user_magisk_test.go
+new file mode 100644
+index 0000000..ba4f6e1
+--- /dev/null
++++ b/util/osuser/user_magisk_test.go
+@@ -0,0 +1,69 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++package osuser
++
++import (
++	"os/user"
++	"path/filepath"
++	"testing"
++)
++
++func TestMagiskAndroidRootLookup(t *testing.T) {
++	old := magiskStateDir
++	t.Cleanup(func() { magiskStateDir = old })
++	magiskStateDir = t.TempDir()
++
++	withoutShell := func(f func(string) (*user.User, error)) func(string) (*user.User, string, error) {
++		return func(s string) (*user.User, string, error) {
++			u, err := f(s)
++			return u, "", err
++		}
++	}
++	for _, mode := range []struct {
++		name   string
++		lookup func(string) (*user.User, string, error)
++		key    string
++		shell  string
++	}{
++		{"username", withoutShell(LookupByUsername), "root", ""},
++		{"username-with-shell", LookupByUsernameWithShell, "root", "/system/bin/sh"},
++		{"uid", withoutShell(LookupByUID), "0", ""},
++		{"uid-with-shell", LookupByUIDWithShell, "0", "/system/bin/sh"},
++	} {
++		t.Run(mode.name, func(t *testing.T) {
++			for _, key := range []string{"root", "0", "guest", "shell", "2000", "1000", "", "ROOT", "00", "+0", "-0", "root ", " root", "root\x00", "root\n"} {
++				t.Run(key, func(t *testing.T) {
++					u, shell, err := mode.lookup(key)
++					if key != mode.key {
++						if err == nil || u != nil || shell != "" {
++							t.Fatalf("unsupported key returned user=%+v shell=%q err=%v", u, shell, err)
++						}
++						return
++					}
++					if err != nil || u == nil || u.Username != "root" || u.Uid != "0" || u.Gid != "0" || u.HomeDir != "/data/local/tmp" || shell != mode.shell {
++						t.Fatalf("root lookup returned user=%+v shell=%q err=%v", u, shell, err)
++					}
++				})
++			}
++		})
++	}
++}
++
++func TestMagiskAndroidPreservesStandardLookup(t *testing.T) {
++	old := magiskStateDir
++	t.Cleanup(func() { magiskStateDir = old })
++	magiskStateDir = filepath.Join(t.TempDir(), "missing")
++
++	want := &user.User{Uid: "1234", Gid: "1234", Username: "guest"}
++	std := func(key string) (*user.User, error) {
++		if key != "guest" {
++			t.Fatalf("standard lookup received %q", key)
++		}
++		return want, nil
++	}
++	got, shell, err := lookupAndroidOrStandard("guest", false, std, false)
++	if got != want || shell != "" || err != nil {
++		t.Fatalf("standard lookup returned user=%+v shell=%q err=%v", got, shell, err)
++	}
 +}
