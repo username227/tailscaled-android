@@ -1,10 +1,8 @@
-osuser: hand back a hardcoded root user on Android
+osuser: restrict Android account lookup to root
 
-In Android, there is no getent/NSS for the lookup to shell out to,
-and the only meaningful Unix user for the SSH server is root.
+Reject non-root names and UIDs without falling back to privileged accounts.
 
 diff --git a/util/osuser/user.go b/util/osuser/user.go
-index fccaae4..d5c298b 100644
 --- a/util/osuser/user.go
 +++ b/util/osuser/user.go
 @@ -10,6 +10,7 @@
@@ -15,24 +13,86 @@ index fccaae4..d5c298b 100644
  	"os/exec"
  	"os/user"
  	"reflect"
-@@ -101,6 +102,20 @@ func lookup(usernameOrUID string, std lookupStd, wantShell bool) (*user.User, st
- 		return u, shell, nil
- 	}
- 
-+	if _, err := os.Stat("/data/adb/tailscale"); err == nil {
-+		var shell string
-+		if wantShell {
-+			shell = "/system/bin/sh"
-+		}
-+		return &user.User{
-+			Uid:      "0",
-+			Gid:      "0",
-+			Username: "root",
-+			Name:     "root",
-+			HomeDir:  "/data/local/tmp",
-+		}, shell, nil
-+	}
+@@ -26,30 +27,52 @@
+-// LookupByUIDWithShell is like os/user.LookupId but handles a few edge cases
+-// like gokrazy and non-cgo lookups, and returns the user shell. The user shell
+-// lookup is best-effort and may be empty.
+-func LookupByUIDWithShell(uid string) (u *user.User, shell string, err error) {
+-	return lookup(uid, user.LookupId, true)
+-}
+-
+-// LookupByUsernameWithShell is like os/user.Lookup but handles a few edge
+-// cases like gokrazy and non-cgo lookups, and returns the user shell. The user
+-// shell lookup is best-effort and may be empty.
+-func LookupByUsernameWithShell(username string) (u *user.User, shell string, err error) {
+-	return lookup(username, user.Lookup, true)
+-}
+-
+-// LookupByUID is like os/user.LookupId but handles a few edge cases like
+-// gokrazy and non-cgo lookups.
+-func LookupByUID(uid string) (*user.User, error) {
+-	u, _, err := lookup(uid, user.LookupId, false)
+-	return u, err
+-}
+-
+-// LookupByUsername is like os/user.Lookup but handles a few edge cases like
+-// gokrazy and non-cgo lookups.
+-func LookupByUsername(username string) (*user.User, error) {
+-	u, _, err := lookup(username, user.Lookup, false)
+-	return u, err
+-}
+-
+-// lookupStd is either user.Lookup or user.LookupId.
+-type lookupStd func(string) (*user.User, error)
++// LookupByUIDWithShell is like os/user.LookupId but handles a few edge cases
++// like gokrazy and non-cgo lookups, and returns the user shell. The user shell
++// lookup is best-effort and may be empty.
++func LookupByUIDWithShell(uid string) (u *user.User, shell string, err error) {
++	return lookupAndroidOrStandard(uid, true, user.LookupId, true)
++}
 +
- 	if runtime.GOOS == "plan9" {
- 		return &user.User{
- 			Uid:      "0",
++// LookupByUsernameWithShell is like os/user.Lookup but handles a few edge
++// cases like gokrazy and non-cgo lookups, and returns the user shell. The user
++// shell lookup is best-effort and may be empty.
++func LookupByUsernameWithShell(username string) (u *user.User, shell string, err error) {
++	return lookupAndroidOrStandard(username, false, user.Lookup, true)
++}
++
++// LookupByUID is like os/user.LookupId but handles a few edge cases like
++// gokrazy and non-cgo lookups.
++func LookupByUID(uid string) (*user.User, error) {
++	u, _, err := lookupAndroidOrStandard(uid, true, user.LookupId, false)
++	return u, err
++}
++
++// LookupByUsername is like os/user.Lookup but handles a few edge cases like
++// gokrazy and non-cgo lookups.
++func LookupByUsername(username string) (*user.User, error) {
++	u, _, err := lookupAndroidOrStandard(username, false, user.Lookup, false)
++	return u, err
++}
++
++// lookupStd is either user.Lookup or user.LookupId.
++type lookupStd func(string) (*user.User, error)
++
++func lookupAndroidOrStandard(key string, byUID bool, std lookupStd, wantShell bool) (*user.User, string, error) {
++	if _, err := os.Stat("/data/adb/tailscale"); err == nil {
++		return lookupAndroidRoot(key, byUID, wantShell)
++	}
++	return lookup(key, std, wantShell)
++}
++
++func lookupAndroidRoot(key string, byUID, wantShell bool) (*user.User, string, error) {
++	if byUID {
++		if key != "0" {
++			return nil, "", fmt.Errorf("unsupported Android UID %q", key)
++		}
++	} else if key != "root" {
++		return nil, "", user.UnknownUserError(key)
++	}
++	var shell string
++	if wantShell {
++		shell = "/system/bin/sh"
++	}
++	return &user.User{Uid: "0", Gid: "0", Username: "root", Name: "root", HomeDir: "/data/local/tmp"}, shell, nil
++}
