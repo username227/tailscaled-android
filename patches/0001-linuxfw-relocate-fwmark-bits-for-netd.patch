@@ -71,24 +71,268 @@ index 3a7a4cf..a0f1033 100644
 +	LinuxBypassMarkNum = 0x10000000
  )
 diff --git a/util/linuxfw/iptables_runner.go b/util/linuxfw/iptables_runner.go
-index ad983fb..5eeff57 100644
 --- a/util/linuxfw/iptables_runner.go
 +++ b/util/linuxfw/iptables_runner.go
-@@ -548,7 +548,7 @@ func (i *iptablesRunner) AddConnmarkSaveRule() error {
- 		for _, rule := range rules {
- 			if strings.Contains(rule, "CONNMARK") &&
- 				strings.Contains(rule, "restore-mark") &&
+@@ -6,6 +6,7 @@
+ package linuxfw
+ 
+ import (
++	"errors"
+ 	"fmt"
+ 	"log"
+ 	"net/netip"
+@@ -533,108 +534,137 @@
+ 	return nil
+ }
+ 
+-// AddConnmarkSaveRule adds conntrack marking rules to save and restore marks.
+-// These rules run in mangle/PREROUTING (to restore marks from conntrack) and
+-// mangle/OUTPUT (to save marks to conntrack) before rp_filter checks, enabling
+-// proper routing table lookups for exit nodes and subnet routers.
++// connmarkRules describes the exact rules owned by this build. Both the
++// packet and connection masks must remain restricted to Tailscale's bits.
++func connmarkRules() []struct {
++	chain string
++	args  []string
++} {
++	return []struct {
++		chain string
++		args  []string
++	}{
++		{"PREROUTING", []string{
++			"-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED",
++			"-m", "connmark", "!", "--mark", "0x0/" + fwmarkMask,
++			"-j", "CONNMARK", "--restore-mark",
++			"--nfmask", fwmarkMask, "--ctmask", fwmarkMask,
++		}},
++		{"OUTPUT", []string{
++			"-m", "conntrack", "--ctstate", "NEW",
++			"-m", "mark", "!", "--mark", "0x0/" + fwmarkMask,
++			"-j", "CONNMARK", "--save-mark",
++			"--nfmask", fwmarkMask, "--ctmask", fwmarkMask,
++		}},
++	}
++}
++
++// countConnmarkRules counts exact rule specifications, never substring
++// matches. iptables -S prefixes rules with -A and prints conntrack states
++// in kernel order, while the fake runner returns the original arguments.
++func countConnmarkRules(rules []string, chain string, args []string) int {
++	count := 0
++	for _, rule := range rules {
++		fields := strings.Fields(rule)
++		if len(fields) >= 2 && fields[0] == "-A" && fields[1] == chain {
++			fields = fields[2:]
++		}
++		for j := 1; j < len(fields); j++ {
++			if fields[j-1] == "--ctstate" && fields[j] == "RELATED,ESTABLISHED" {
++				fields[j] = "ESTABLISHED,RELATED"
++			}
++		}
++		if slices.Equal(fields, args) {
++			count++
++		}
++	}
++	return count
++}
++
++func reconcileConnmarkRule(ipt iptablesInterface, chain string, args []string, enable bool) error {
++	rules, err := ipt.List("mangle", chain)
++	if err != nil {
++		return fmt.Errorf("listing mangle/%s: %w", chain, err)
++	}
++	exists, err := ipt.Exists("mangle", chain, args...)
++	if err != nil {
++		return fmt.Errorf("checking connmark rule in mangle/%s: %w", chain, err)
++	}
++	if enable {
++		if !exists {
++			// Retain upstream placement for newly installed rules. Do not
++			// move an existing rule or reorder Android/vendor rules.
++			if err := ipt.Insert("mangle", chain, 1, args...); err != nil {
++				return fmt.Errorf("adding connmark rule in mangle/%s: %w", chain, err)
++			}
++			return nil
++		}
++		count := countConnmarkRules(rules, chain, args)
++		if count == 0 {
++			// An unfamiliar listing representation is not evidence that
++			// it is safe to insert or delete anything.
++			return fmt.Errorf("cannot identify existing connmark rule in mangle/%s listing", chain)
++		}
++		// Delete by full specification, never by an index that could
++		// refer to a vendor rule if another process changes the chain.
++		for n := 1; n < count; n++ {
++			if err := ipt.Delete("mangle", chain, args...); err != nil {
++				return fmt.Errorf("deduplicating connmark rule in mangle/%s: %w", chain, err)
++			}
++		}
++		return nil
++	}
++
++	// On cleanup remove every exact match, including duplicates and
++	// rules left by a partially failed installation. Bound the loop by
++	// the initial chain size to avoid spinning on concurrent writers.
++	for n := 0; exists && n < len(rules); n++ {
++		if err := ipt.Delete("mangle", chain, args...); err != nil {
++			return fmt.Errorf("deleting connmark rule in mangle/%s: %w", chain, err)
++		}
++		exists, err = ipt.Exists("mangle", chain, args...)
++		if err != nil {
++			return fmt.Errorf("checking connmark cleanup in mangle/%s: %w", chain, err)
++		}
++	}
++	if exists {
++		return fmt.Errorf("connmark rule remains in mangle/%s after cleanup", chain)
++	}
++	return nil
++}
++
++func reconcileConnmarkRules(ipt iptablesInterface, enable bool) error {
++	var errs []error
++	for _, rule := range connmarkRules() {
++		if err := reconcileConnmarkRule(ipt, rule.chain, rule.args, enable); err != nil {
++			errs = append(errs, err)
++		}
++	}
++	return errors.Join(errs...)
++}
++
++// AddConnmarkSaveRule independently repairs the save and restore rules in
++// each supported IP family, so retries can recover from partial installation.
+ func (i *iptablesRunner) AddConnmarkSaveRule() error {
+-	// Check if rules already exist (idempotency)
+-	for _, ipt := range i.getTables() {
+-		rules, err := ipt.List("mangle", "PREROUTING")
+-		if err != nil {
+-			continue
+-		}
+-		// Look for existing connmark restore rule
+-		for _, rule := range rules {
+-			if strings.Contains(rule, "CONNMARK") &&
+-				strings.Contains(rule, "restore-mark") &&
 -				strings.Contains(rule, "ctmask 0xff0000") {
-+				strings.Contains(rule, "ctmask "+fwmarkMask) {
- 				// Rules already exist, skip adding
- 				return nil
- 			}
+-				// Rules already exist, skip adding
+-				return nil
+-			}
+-		}
+-	}
+-
+-	// mangle/PREROUTING: Restore mark from conntrack for ESTABLISHED/RELATED connections
+-	// This runs BEFORE routing decision and rp_filter check
+-	// The connmark check ensures we only restore when Tailscale has marked the connection,
+-	// preventing us from wiping mark bits set by other systems when ct mark is zero.
+-	for _, ipt := range i.getTables() {
+-		args := []string{
+-			"-m", "conntrack",
+-			"--ctstate", "ESTABLISHED,RELATED",
+-			"-m", "connmark",
+-			"!", "--mark", "0x0/" + fwmarkMask, // Only restore if ct mark has Tailscale bits set
+-			"-j", "CONNMARK",
+-			"--restore-mark",
+-			"--nfmask", fwmarkMask,
+-			"--ctmask", fwmarkMask,
+-		}
+-		if err := ipt.Insert("mangle", "PREROUTING", 1, args...); err != nil {
+-			return fmt.Errorf("adding %v in mangle/PREROUTING: %w", args, err)
+-		}
+-	}
+-
+-	// mangle/OUTPUT: Save mark to conntrack for NEW connections with non-zero marks
+-	for _, ipt := range i.getTables() {
+-		args := []string{
+-			"-m", "conntrack",
+-			"--ctstate", "NEW",
+-			"-m", "mark",
+-			"!", "--mark", "0x0/" + fwmarkMask,
+-			"-j", "CONNMARK",
+-			"--save-mark",
+-			"--nfmask", fwmarkMask,
+-			"--ctmask", fwmarkMask,
+-		}
+-		if err := ipt.Insert("mangle", "OUTPUT", 1, args...); err != nil {
+-			return fmt.Errorf("adding %v in mangle/OUTPUT: %w", args, err)
+-		}
+-	}
+-
+-	return nil
+-}
+-
+-// DelConnmarkSaveRule removes conntrack marking rules added by AddConnmarkSaveRule.
++	var errs []error
++	for idx, ipt := range i.getTables() {
++		if err := reconcileConnmarkRules(ipt, true); err != nil {
++			errs = append(errs, fmt.Errorf("IPv%d connmark: %w", 4+2*idx, err))
++		}
++	}
++	return errors.Join(errs...)
++}
++
++// DelConnmarkSaveRule removes all exact matches from both supported families,
++// continuing cleanup even if one family or chain fails.
+ func (i *iptablesRunner) DelConnmarkSaveRule() error {
+-	for _, ipt := range i.getTables() {
+-		// Delete PREROUTING rule
+-		args := []string{
+-			"-m", "conntrack",
+-			"--ctstate", "ESTABLISHED,RELATED",
+-			"-m", "connmark",
+-			"!", "--mark", "0x0/" + fwmarkMask,
+-			"-j", "CONNMARK",
+-			"--restore-mark",
+-			"--nfmask", fwmarkMask,
+-			"--ctmask", fwmarkMask,
+-		}
+-		if err := ipt.Delete("mangle", "PREROUTING", args...); err != nil {
+-			if !isNotExistError(err) {
+-				return fmt.Errorf("deleting connmark rule in mangle/PREROUTING: %w", err)
+-			}
+-			// Rule doesn't exist - this is fine for idempotency
+-		}
+-
+-		// Delete OUTPUT rule
+-		args = []string{
+-			"-m", "conntrack",
+-			"--ctstate", "NEW",
+-			"-m", "mark",
+-			"!", "--mark", "0x0/" + fwmarkMask,
+-			"-j", "CONNMARK",
+-			"--save-mark",
+-			"--nfmask", fwmarkMask,
+-			"--ctmask", fwmarkMask,
+-		}
+-		if err := ipt.Delete("mangle", "OUTPUT", args...); err != nil {
+-			if !isNotExistError(err) {
+-				return fmt.Errorf("deleting connmark rule in mangle/OUTPUT: %w", err)
+-			}
+-			// Rule doesn't exist - this is fine for idempotency
+-		}
+-	}
+-	return nil
++	var errs []error
++	for idx, ipt := range i.getTables() {
++		if err := reconcileConnmarkRules(ipt, false); err != nil {
++			errs = append(errs, fmt.Errorf("IPv%d connmark: %w", 4+2*idx, err))
++		}
++	}
++	return errors.Join(errs...)
+ }
+ 
+ // buildMagicsockPortRule generates the string slice containing the arguments
 diff --git a/util/linuxfw/iptables_runner_test.go b/util/linuxfw/iptables_runner_test.go
 --- a/util/linuxfw/iptables_runner_test.go
 +++ b/util/linuxfw/iptables_runner_test.go
-@@ -366,24 +366,24 @@
- func TestAddAndDelConnmarkSaveRule(t *testing.T) {
- 	preroutingArgs := []string{
+@@ -6,7 +6,9 @@
+ package linuxfw
+ 
+ import (
++	"errors"
+ 	"net/netip"
++	"slices"
+ 	"strings"
+ 	"testing"
+ 
+@@ -368,22 +370,22 @@
  		"-m", "conntrack",
  		"--ctstate", "ESTABLISHED,RELATED",
  		"-m", "connmark",
@@ -97,8 +341,8 @@ diff --git a/util/linuxfw/iptables_runner_test.go b/util/linuxfw/iptables_runner
  		"-j", "CONNMARK",
  		"--restore-mark",
 -		"--nfmask", "0xff0000",
-+		"--nfmask", "0x1e000000",
 -		"--ctmask", "0xff0000",
++		"--nfmask", "0x1e000000",
 +		"--ctmask", "0x1e000000",
  	}
  
@@ -111,12 +355,264 @@ diff --git a/util/linuxfw/iptables_runner_test.go b/util/linuxfw/iptables_runner
  		"-j", "CONNMARK",
  		"--save-mark",
 -		"--nfmask", "0xff0000",
-+		"--nfmask", "0x1e000000",
 -		"--ctmask", "0xff0000",
++		"--nfmask", "0x1e000000",
 +		"--ctmask", "0x1e000000",
  	}
  
  	t.Run("with_ipv6", func(t *testing.T) {
+@@ -503,6 +505,181 @@
+ 			t.Errorf("IPv4 OUTPUT connmark rule still exists after deletion")
+ 		}
+ 	})
++	t.Run("repair_every_partial_state", func(t *testing.T) {
++		// Every possible subset of two rules in two address families.
++		for present := 0; present < 16; present++ {
++			iptr := newFakeIPTablesRunner()
++			for idx, ipt := range iptr.getTables() {
++				for j, rule := range connmarkRules() {
++					if present&(1<<(2*idx+j)) != 0 {
++						if err := ipt.Append("mangle", rule.chain, rule.args...); err != nil {
++							t.Fatal(err)
++						}
++					}
++				}
++			}
++			for range 2 {
++				if err := iptr.AddConnmarkSaveRule(); err != nil {
++					t.Fatalf("partial state %04b: %v", present, err)
++				}
++			}
++			for _, ipt := range iptr.getTables() {
++				for _, rule := range connmarkRules() {
++					got, err := ipt.List("mangle", rule.chain)
++					if err != nil || len(got) != 1 || got[0] != strings.Join(rule.args, " ") {
++						t.Fatalf("partial state %04b, %s: %v, %v", present, rule.chain, got, err)
++					}
++				}
++			}
++		}
++	})
++
++	t.Run("duplicates_and_foreign_rules", func(t *testing.T) {
++		iptr := newFakeIPTablesRunner()
++		for _, ipt := range iptr.getTables() {
++			for _, rule := range connmarkRules() {
++				// A superficially similar rule using our mask but with an
++				// additional protocol match must never be deleted or
++				// mistaken for the unrestricted Tailscale rule.
++				foreign := append([]string{"-p", "tcp"}, rule.args...)
++				vendor := []string{"-j", "MARK", "--set-xmark", "0x44b/0xffffffff"}
++				for _, args := range [][]string{vendor, foreign, rule.args, rule.args, rule.args} {
++					if err := ipt.Append("mangle", rule.chain, args...); err != nil {
++						t.Fatal(err)
++					}
++				}
++			}
++		}
++		for range 2 {
++			if err := iptr.AddConnmarkSaveRule(); err != nil {
++				t.Fatal(err)
++			}
++		}
++		for _, ipt := range iptr.getTables() {
++			for _, rule := range connmarkRules() {
++				got, err := ipt.List("mangle", rule.chain)
++				want := []string{"-j MARK --set-xmark 0x44b/0xffffffff", "-p tcp " + strings.Join(rule.args, " "), strings.Join(rule.args, " ")}
++				if err != nil || !slices.Equal(got, want) {
++					t.Fatalf("after dedup: %v, want %v, err %v", got, want, err)
++				}
++				// Simulate stale duplicates left after a daemon crash.
++				if err := ipt.Append("mangle", rule.chain, rule.args...); err != nil {
++					t.Fatal(err)
++				}
++			}
++		}
++		for range 2 {
++			if err := iptr.DelConnmarkSaveRule(); err != nil {
++				t.Fatal(err)
++			}
++		}
++		for _, ipt := range iptr.getTables() {
++			for _, rule := range connmarkRules() {
++				got, err := ipt.List("mangle", rule.chain)
++				want := []string{"-j MARK --set-xmark 0x44b/0xffffffff", "-p tcp " + strings.Join(rule.args, " ")}
++				if err != nil || !slices.Equal(got, want) {
++					t.Fatalf("after cleanup: %v, want %v, err %v", got, want, err)
++				}
++				// Foreign rule alone must not suppress installation.
++				if err := reconcileConnmarkRule(ipt, rule.chain, rule.args, true); err != nil {
++					t.Fatal(err)
++				}
++				got, err = ipt.List("mangle", rule.chain)
++				want = append([]string{strings.Join(rule.args, " ")}, want...)
++				if err != nil || !slices.Equal(got, want) {
++					t.Fatalf("foreign-only repair: %v, want %v, err %v", got, want, err)
++				}
++			}
++		}
++	})
++
++	t.Run("canonical_listing", func(t *testing.T) {
++		rule := connmarkRules()[0]
++		rendered := "-A PREROUTING " + strings.ReplaceAll(strings.Join(rule.args, " "), "ESTABLISHED,RELATED", "RELATED,ESTABLISHED")
++		rules := []string{"-P PREROUTING ACCEPT", rendered, rendered, rendered + " -m comment --comment vendor"}
++		if got := countConnmarkRules(rules, rule.chain, rule.args); got != 2 {
++			t.Fatalf("canonical count %d, want 2", got)
++		}
++	})
++
++	t.Run("retry_after_errors", func(t *testing.T) {
++		for _, operation := range []string{"list", "exists", "insert", "delete"} {
++			iptr := newFakeIPTablesRunner()
++			if operation == "delete" {
++				if err := iptr.AddConnmarkSaveRule(); err != nil {
++					t.Fatal(err)
++				}
++			}
++			fault := &connmarkFaultIPT{iptablesInterface: iptr.ipt4, operation: operation}
++			iptr.ipt4 = fault
++			if operation == "delete" {
++				if err := iptr.DelConnmarkSaveRule(); err == nil {
++					t.Fatal("expected deletion failure")
++				}
++			} else if err := iptr.AddConnmarkSaveRule(); err == nil {
++				t.Fatalf("expected %s failure", operation)
++			}
++			// The other rule and family are still reconciled.
++			want := operation != "delete"
++			for _, ipt := range iptr.getTables() {
++				got, err := ipt.Exists("mangle", "OUTPUT", outputArgs...)
++				if err != nil || got != want {
++					t.Fatalf("%s: OUTPUT present %t, want %t, err %v", operation, got, want, err)
++				}
++			}
++			fault.operation = ""
++			if operation == "delete" {
++				if err := iptr.DelConnmarkSaveRule(); err != nil {
++					t.Fatal(err)
++				}
++			} else if err := iptr.AddConnmarkSaveRule(); err != nil {
++				t.Fatal(err)
++			}
++			for _, ipt := range iptr.getTables() {
++				for _, rule := range connmarkRules() {
++					got, err := ipt.List("mangle", rule.chain)
++					if err != nil || (want && len(got) != 1) || (!want && len(got) != 0) {
++						t.Fatalf("%s retry: %s: %v, %v", operation, rule.chain, got, err)
++					}
++				}
++			}
++		}
++	})
++}
++
++// connmarkFaultIPT fails one operation on IPv4 PREROUTING, allowing tests
++// to verify the other chain and family still receive attention.
++type connmarkFaultIPT struct {
++	iptablesInterface
++	operation string
++}
++
++func (f *connmarkFaultIPT) List(table, chain string) ([]string, error) {
++	if f.operation == "list" && chain == "PREROUTING" {
++		return nil, errors.New("injected list failure")
++	}
++	return f.iptablesInterface.List(table, chain)
++}
++
++func (f *connmarkFaultIPT) Exists(table, chain string, args ...string) (bool, error) {
++	if f.operation == "exists" && chain == "PREROUTING" {
++		return false, errors.New("injected exists failure")
++	}
++	return f.iptablesInterface.Exists(table, chain, args...)
++}
++
++func (f *connmarkFaultIPT) Insert(table, chain string, pos int, args ...string) error {
++	if f.operation == "insert" && chain == "PREROUTING" {
++		return errors.New("injected insert failure")
++	}
++	return f.iptablesInterface.Insert(table, chain, pos, args...)
++}
++
++func (f *connmarkFaultIPT) Delete(table, chain string, args ...string) error {
++	if f.operation == "delete" && chain == "PREROUTING" {
++		return errors.New("injected delete failure")
++	}
++	return f.iptablesInterface.Delete(table, chain, args...)
+ }
+ 
+ func TestAddAndDelCGNATRules(t *testing.T) {
+diff --git a/util/linuxfw/iptables.go b/util/linuxfw/iptables.go
+--- a/util/linuxfw/iptables.go
++++ b/util/linuxfw/iptables.go
+@@ -208,6 +208,10 @@
+ 
+ 	var errs []error
+ 
++	if err := reconcileConnmarkRules(ipt, false); err != nil {
++		errs = append(errs, err)
++	}
++
+ 	if err := delTSHook(ipt, "filter", "INPUT", logf); err != nil {
+ 		errs = append(errs, err)
+ 	}
+diff --git a/wgengine/router/osrouter/router_linux.go b/wgengine/router/osrouter/router_linux.go
+--- a/wgengine/router/osrouter/router_linux.go
++++ b/wgengine/router/osrouter/router_linux.go
+@@ -107,6 +107,7 @@
+ 	snatSubnetRoutes  bool
+ 	statefulFiltering bool
+ 	connmarkEnabled   bool // whether connmark rules are currently enabled
++	connmarkDirty     bool // an incomplete add or delete needs reconciliation
+ 	netfilterMode     preftype.NetfilterMode
+ 	netfilterKind     string
+ 	cgnatMode         linuxfw.CGNATMode
+@@ -554,16 +555,18 @@
+ 	// (desired state) so we don't call into the runner when chain setup failed.
+ 	netfilterOn := r.netfilterMode == netfilterOn
+ 	switch {
+-	case netfilterOn == r.connmarkEnabled:
++	case netfilterOn && r.connmarkEnabled && !r.connmarkDirty:
+ 		// state already correct, nothing to do.
+ 	case netfilterOn:
+ 		r.logf("enabling connmark-based rp_filter workaround")
++		r.connmarkDirty = true
+ 		if err := r.nfr.AddConnmarkSaveRule(); err != nil {
+ 			r.logf("warning: failed to add connmark rules (rp_filter workaround may not work): %v", err)
+ 			errs = append(errs, fmt.Errorf("enabling connmark rules: %w", err))
+ 		} else {
+ 			// Only update state on success to keep it in sync with actual rules
+ 			r.connmarkEnabled = true
++			r.connmarkDirty = false
+ 		}
+ 		// Enable src_valid_mark so the kernel uses the packet's fwmark
+ 		// during the rp_filter reverse-path check. Without this, the
+@@ -573,17 +576,16 @@
+ 		if err := writeSysctl("net.ipv4.conf.all.src_valid_mark", "1"); err != nil {
+ 			r.logf("warning: failed to enable src_valid_mark: %v", err)
+ 		}
+-	default:
++	case r.connmarkEnabled || r.connmarkDirty:
+ 		r.logf("disabling connmark-based rp_filter workaround")
++		r.connmarkEnabled = false
++		r.connmarkDirty = true
+ 		if err := r.nfr.DelConnmarkSaveRule(); err != nil {
+-			// Deletion errors are only logged, not returned, because:
+-			// 1. Rules may not exist (e.g., first run or after manual deletion)
+-			// 2. Failure to delete is less critical than failure to add
+-			// 3. We still want to update state to attempt re-add on next enable
+ 			r.logf("warning: failed to delete connmark rules: %v", err)
+-		}
+-		// Always clear state when disabling, even if delete failed
+-		r.connmarkEnabled = false
++			errs = append(errs, fmt.Errorf("disabling connmark rules: %w", err))
++		} else {
++			r.connmarkDirty = false
++		}
+ 	}
+ 
+ 	// Issue 11405: enable IP forwarding on gokrazy.
 diff --git a/util/linuxfw/nftables_runner.go b/util/linuxfw/nftables_runner.go
 index dd09618..7f4699d 100644
 --- a/util/linuxfw/nftables_runner.go
