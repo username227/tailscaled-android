@@ -1,50 +1,130 @@
-tailssh: derive the default PATH from init's environment on Android
-
-In Android, the canonical system PATH matches none of the hardcoded
-defaults; read it from /proc/1/environ instead.
+tailssh: use a bounded Android system PATH and direct shell execution
 
 diff --git a/ssh/tailssh/user_unix.go b/ssh/tailssh/user_unix.go
-index d482b09..356fa63 100644
 --- a/ssh/tailssh/user_unix.go
 +++ b/ssh/tailssh/user_unix.go
-@@ -6,6 +6,7 @@
- package tailssh
+@@ -80,6 +80,9 @@
+ var defaultPathTmpl = envknob.RegisterString("TAILSCALE_SSH_DEFAULT_PATH")
  
- import (
-+	"bytes"
- 	"os"
- 	"os/exec"
- 	"os/user"
-@@ -103,12 +104,32 @@ func defaultPathForUser(u *userMeta) string {
- 	case distro.NixOS:
- 		return defaultPathForUserOnNixOS(&u.User)
+ func defaultPathForUser(u *userMeta) string {
++	if runtime.GOOS == "linux" && u.HomeDir == "/data/adb/tailscale/home" {
++		return magiskSSHPath(os.ReadFile)
++	}
+ 	if s := defaultPathTmpl(); s != "" {
+ 		return expandDefaultPathTmpl(s, &u.User)
  	}
-+	if _, err := os.Stat("/data/adb/tailscale"); err == nil {
-+		if p := pathFromInitEnviron(); p != "" {
-+			return p
-+		}
+diff --git a/ssh/tailssh/incubator.go b/ssh/tailssh/incubator.go
+--- a/ssh/tailssh/incubator.go
++++ b/ssh/tailssh/incubator.go
+@@ -547,6 +547,10 @@
+ // the incubator to launch the shell.
+ // See http://github.com/tailscale/tailscale/issues/4908.
+ func shouldAttemptLoginShell(dlogf logger.Logf, ia incubatorArgs) bool {
++	// Magisk already runs as root; Android login/su are not Linux PAM tools.
++	if runtime.GOOS == "linux" && ia.loginShell == "/system/bin/sh" {
++		return false
 +	}
- 	if isRoot {
- 		return "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
- 	}
- 	return "/usr/local/bin:/usr/bin:/bin"
- }
- 
-+// pathFromInitEnviron returns the value of PATH from /proc/1/environ
-+// (init's environment), or "" if it can't be read or doesn't set PATH.
-+func pathFromInitEnviron() string {
-+	b, err := os.ReadFile("/proc/1/environ")
-+	if err != nil {
-+		return ""
-+	}
-+	for _, kv := range bytes.Split(b, []byte{0}) {
-+		if rest, ok := bytes.CutPrefix(kv, []byte("PATH=")); ok {
-+			return string(rest)
-+		}
-+	}
-+	return ""
-+}
+ 	if ia.forceV1Behavior && ia.isSFTP {
+ 		// v1 behavior did not run SFTP within a login shell.
+ 		dlogf("Forcing v1 behavior, won't use login shell for SFTP")
+diff --git a/ssh/tailssh/path_magisk.go b/ssh/tailssh/path_magisk.go
+new file mode 100644
+--- /dev/null
++++ b/ssh/tailssh/path_magisk.go
+@@ -0,0 +1,55 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
 +
- func defaultPathForUserOnNixOS(u *user.User) string {
- 	for lr := range lineiter.File("/etc/pam/environment") {
- 		lineb, err := lr.Value()
++//go:build (linux && !android) || (darwin && !ios) || freebsd || openbsd || plan9
++
++package tailssh
++
++import "strings"
++
++const magiskFallbackPATH = "/system/bin:/system/xbin:/system_ext/bin:/product/bin:/vendor/bin:/odm/bin"
++
++// Only accept exact system directory names, never arbitrary writable paths.
++// Mount ownership and SELinux are separately qualified on the device.
++func magiskSSHPath(read func(string) ([]byte, error)) string {
++	b, err := read("/proc/1/environ")
++	if err != nil || len(b) > 1024*1024 {
++		return magiskFallbackPATH
++	}
++	var value string
++	found := false
++	for _, kv := range strings.Split(string(b), "\x00") {
++		if p, ok := strings.CutPrefix(kv, "PATH="); ok {
++			if found {
++				return magiskFallbackPATH
++			}
++			value, found = p, true
++		}
++	}
++	allowed := strings.Split(magiskFallbackPATH, ":")
++	seen := map[string]bool{}
++	var result []string
++	for _, p := range strings.Split(value, ":") {
++		valid := false
++		for _, a := range allowed {
++			if p == a {
++				valid = true
++				break
++			}
++		}
++		if !valid {
++			return magiskFallbackPATH
++		}
++		if !seen[p] {
++			result = append(result, p)
++			seen[p] = true
++		}
++	}
++	// Always include the standard system paths, including Magisk's product/bin.
++	for _, p := range allowed {
++		if !seen[p] {
++			result = append(result, p)
++		}
++	}
++	return strings.Join(result, ":")
++}
+diff --git a/ssh/tailssh/path_magisk_test.go b/ssh/tailssh/path_magisk_test.go
+new file mode 100644
+--- /dev/null
++++ b/ssh/tailssh/path_magisk_test.go
+@@ -0,0 +1,36 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build linux && !android
++
++package tailssh
++
++import (
++	"errors"
++	"os/user"
++	"slices"
++	"testing"
++	"tailscale.com/types/logger"
++)
++
++func TestMagiskAndroidSSHPath(t *testing.T) {
++	for _, env := range []string{"", "PATH=", "PATH=.:/system/bin", "PATH=/data/local/tmp", "PATH=/system/bin:", "PATH=/system/bin/../bin", "PATH=/system/bin\x00PATH=/vendor/bin", "PATH=/system/bin\n"} {
++		if got := magiskSSHPath(func(string) ([]byte,error) { return []byte(env),nil }); got != magiskFallbackPATH {
++			t.Errorf("unsafe input %q: %q",env,got)
++		}
++	}
++	if got := magiskSSHPath(func(string) ([]byte,error) { return nil,errors.New("denied") }); got != magiskFallbackPATH {
++		t.Fatal(got)
++	}
++	if got := magiskSSHPath(func(string) ([]byte,error) { return []byte("HOME=/bad\x00PATH=/vendor/bin:/system/bin:/vendor/bin\x00"),nil }); got != "/vendor/bin:/system/bin:/system/xbin:/system_ext/bin:/product/bin:/odm/bin" {
++		t.Fatal(got)
++	}
++	u := &userMeta{User:user.User{Username:"root",Uid:"0",Gid:"0",HomeDir:"/data/adb/tailscale/home"},loginShellCached:"/system/bin/sh"}
++	env := envForUser(u)
++	for _, want := range []string{"USER=root","LOGNAME=root","HOME=/data/adb/tailscale/home","SHELL=/system/bin/sh","PATH="+defaultPathForUser(u)} {
++		if !slices.Contains(env,want) { t.Errorf("missing %q in %v",want,env) }
++	}
++	if shouldAttemptLoginShell(logger.Discard,incubatorArgs{loginShell:"/system/bin/sh"}) {
++		t.Fatal("Android login/su must not be used")
++	}
++}

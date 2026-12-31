@@ -1,0 +1,3 @@
+# Android SSH environment
+
+Checkpoint 1.7 uses only exact allowlisted Android system PATH entries from init, with a deterministic fallback and duplicate removal. The protected root home selects this policy before the upstream PATH override. The standard system directories are always included, including /product/bin for Magisk executables. Android shell sessions skip Linux login/su and use the existing direct incubator path. Existing upstream environment forwarding restrictions remain in force. Tests cover malformed PATH, read failure, duplicates, root environment and login selection. Mount trust, SELinux, actual interactive/noninteractive/SFTP behavior and full forwarded-environment review remain for device qualification and phase-one review.
