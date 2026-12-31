@@ -1,0 +1,722 @@
+diff --git a/net/netmon/interfaces_linux.go b/net/netmon/interfaces_linux.go
+--- a/net/netmon/interfaces_linux.go
++++ b/net/netmon/interfaces_linux.go
+@@ -127,6 +127,9 @@
+ }
+ 
+ func defaultRoute() (d DefaultRouteDetails, err error) {
++	if magiskAndroidPolicyRouting {
++		return magiskDefaultRoute()
++	}
+ 	v, err := defaultRouteInterfaceProcNet()
+ 	if err == nil {
+ 		d.InterfaceName = v
+diff --git a/net/netmon/magisk_policy_linux.go b/net/netmon/magisk_policy_linux.go
+new file mode 100644
+--- /dev/null
++++ b/net/netmon/magisk_policy_linux.go
+@@ -0,0 +1,139 @@
++//go:build linux && !android
++
++package netmon
++
++import (
++	"encoding/binary"
++	"fmt"
++	"net"
++	"net/netip"
++	"os"
++	"time"
++
++	"github.com/jsimonetti/rtnetlink"
++	"github.com/mdlayher/netlink"
++	"golang.org/x/sys/unix"
++	"tailscale.com/tsconst"
++)
++
++// The module is built as Linux, not GOOS=android. Keep the ordinary Linux
++// lookup for build/test hosts; on Android never guess from another table.
++var magiskAndroidPolicyRouting = func() bool {
++	_, err := os.Stat("/system/bin/netd")
++	return err == nil
++}()
++
++func magiskRouteTable(r rtnetlink.RouteMessage) uint32 {
++	if r.Attributes.Table != 0 {
++		return r.Attributes.Table
++	}
++	return uint32(r.Table)
++}
++
++// A route-get asks the kernel to evaluate routing policy without sending
++// packets. The reserved probe destinations are only representative of a
++// default route, not a reachability test or a binding decision.
++func magiskRouteRequest(dst netip.Addr, uid uint32) (netlink.Message, error) {
++	r := rtnetlink.RouteMessage{
++		Family: unix.AF_INET6,
++		DstLength: uint8(dst.BitLen()),
++		Flags: unix.RTM_F_LOOKUP_TABLE,
++		Attributes: rtnetlink.RouteAttributes{
++			Dst: net.IP(dst.AsSlice()),
++			Mark: uint32(tsconst.LinuxBypassMarkNum),
++		},
++	}
++	if dst.Is4() {
++		r.Family = unix.AF_INET
++	}
++	data, err := r.MarshalBinary()
++	if err != nil {
++		return netlink.Message{}, err
++	}
++	// rtnetlink's RouteAttributes does not expose RTA_UID.
++	uidBytes := make([]byte, 4)
++	binary.NativeEndian.PutUint32(uidBytes, uid)
++	attr, err := netlink.MarshalAttributes([]netlink.Attribute{{Type: unix.RTA_UID, Data: uidBytes}})
++	if err != nil {
++		return netlink.Message{}, err
++	}
++	return netlink.Message{
++		Header: netlink.Header{Type: unix.RTM_GETROUTE, Flags: netlink.Request},
++		Data: append(data, attr...),
++	}, nil
++}
++
++func magiskLookupRoute(c *netlink.Conn, dst netip.Addr) (magiskPolicyRoute, error) {
++	req, err := magiskRouteRequest(dst, uint32(os.Geteuid()))
++	if err != nil {
++		return magiskPolicyRoute{}, err
++	}
++	msgs, err := c.Execute(req)
++	if err != nil {
++		return magiskPolicyRoute{}, err
++	}
++	return magiskRouteResult(msgs, net.InterfaceByIndex)
++}
++
++func magiskRouteResult(msgs []netlink.Message, ifaceByIndex func(int) (*net.Interface, error)) (magiskPolicyRoute, error) {
++	if len(msgs) != 1 || msgs[0].Header.Type != unix.RTM_NEWROUTE {
++		return magiskPolicyRoute{}, errNoDefaultRoute
++	}
++	var r rtnetlink.RouteMessage
++	if err := r.UnmarshalBinary(msgs[0].Data); err != nil {
++		return magiskPolicyRoute{}, err
++	}
++	table := magiskRouteTable(r)
++	if r.Type != unix.RTN_UNICAST || table == tsTable || r.Attributes.OutIface == 0 {
++		return magiskPolicyRoute{}, errNoDefaultRoute
++	}
++	iface, err := ifaceByIndex(int(r.Attributes.OutIface))
++	if err != nil {
++		return magiskPolicyRoute{}, err
++	}
++	tsName, _ := TailscaleInterfaceName()
++	if iface == nil || iface.Flags&net.FlagLoopback != 0 || iface.Flags&net.FlagUp == 0 || iface.Name == tsName {
++		return magiskPolicyRoute{}, errNoDefaultRoute
++	}
++	return magiskPolicyRoute{
++		InterfaceIndex: iface.Index,
++		InterfaceName: iface.Name,
++		Table: table,
++		Gateway: netaddrIP(r.Attributes.Gateway),
++		Source: netaddrIP(r.Attributes.Src),
++	}, nil
++}
++
++func magiskDefaultRoute() (d DefaultRouteDetails, err error) {
++	c, err := netlink.Dial(unix.NETLINK_ROUTE, nil)
++	if err != nil {
++		return d, err
++	}
++	defer c.Close()
++	return magiskRouteSnapshot(func(dst netip.Addr) (magiskPolicyRoute, error) {
++		if err := c.SetDeadline(time.Now().Add(time.Second)); err != nil {
++			return magiskPolicyRoute{}, err
++		}
++		return magiskLookupRoute(c, dst)
++	})
++}
++
++func magiskRouteSnapshot(lookup func(netip.Addr) (magiskPolicyRoute, error)) (d DefaultRouteDetails, err error) {
++	for i, dst := range []netip.Addr{netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("2001:db8::1")} {
++		r, err := lookup(dst)
++		if err != nil {
++			continue
++		}
++		d.magiskRoutes[i] = r
++		// Keep the existing single-interface API (IPv4 first) while tracking
++		// changes to either family independently.
++		if d.InterfaceIndex == 0 {
++			d.InterfaceIndex = r.InterfaceIndex
++			d.InterfaceName = r.InterfaceName
++		}
++	}
++	if d.InterfaceIndex == 0 {
++		return d, fmt.Errorf("marked IPv4 and IPv6 lookup: %w", errNoDefaultRoute)
++	}
++	return d, nil
++}
+diff --git a/net/netmon/magisk_policy_linux_test.go b/net/netmon/magisk_policy_linux_test.go
+new file mode 100644
+--- /dev/null
++++ b/net/netmon/magisk_policy_linux_test.go
+@@ -0,0 +1,177 @@
++//go:build linux && !android
++
++package netmon
++
++import (
++	"encoding/binary"
++	"net"
++	"net/netip"
++	"testing"
++
++	"github.com/jsimonetti/rtnetlink"
++	"github.com/mdlayher/netlink"
++	"golang.org/x/sys/unix"
++	"tailscale.com/tsconst"
++	"tailscale.com/util/eventbus"
++)
++
++func TestMagiskPolicyRouteRequest(t *testing.T) {
++	for _, dst := range []netip.Addr{netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("2001:db8::1")} {
++		req, err := magiskRouteRequest(dst, 1234)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if req.Header.Type != unix.RTM_GETROUTE || req.Header.Flags != netlink.Request {
++			t.Fatalf("not a read-only route lookup: %+v", req.Header)
++		}
++		var r rtnetlink.RouteMessage
++		if err := r.UnmarshalBinary(req.Data); err != nil {
++			t.Fatal(err)
++		}
++		if (dst.Is4() && r.Family != unix.AF_INET) || (!dst.Is4() && r.Family != unix.AF_INET6) ||
++			r.DstLength != uint8(dst.BitLen()) || netaddrIP(r.Attributes.Dst) != dst ||
++			r.Attributes.Mark != uint32(tsconst.LinuxBypassMarkNum) || r.Attributes.OutIface != 0 ||
++			r.Flags != unix.RTM_F_LOOKUP_TABLE {
++			t.Fatalf("incorrect route request: %+v", r)
++		}
++		attrs, err := netlink.UnmarshalAttributes(req.Data[unix.SizeofRtMsg:])
++		if err != nil {
++			t.Fatal(err)
++		}
++		found := false
++		for _, a := range attrs {
++			if a.Type == unix.RTA_UID {
++				found = len(a.Data) == 4 && binary.NativeEndian.Uint32(a.Data) == 1234
++			}
++		}
++		if !found {
++			t.Fatal("missing policy UID")
++		}
++	}
++}
++
++func TestMagiskPolicyRouteResult(t *testing.T) {
++	for _, tt := range []struct {
++		name string
++		table uint32
++		lowTable uint8
++		typ uint8
++		out uint32
++		flags net.Flags
++		ok bool
++	}{
++		{"extended-table", 1025, 252, unix.RTN_UNICAST, 4, net.FlagUp, true},
++		{"gatewayless-mobile", 1040, 252, unix.RTN_UNICAST, 4, net.FlagUp, true},
++		{"own-table", 52, 252, unix.RTN_UNICAST, 4, net.FlagUp, false},
++		{"own-table-header", 0, 52, unix.RTN_UNICAST, 4, net.FlagUp, false},
++		{"prohibited", 1025, 252, unix.RTN_PROHIBIT, 4, net.FlagUp, false},
++		{"no-interface", 1025, 252, unix.RTN_UNICAST, 0, net.FlagUp, false},
++		{"down", 1025, 252, unix.RTN_UNICAST, 4, 0, false},
++		{"loopback", 1025, 252, unix.RTN_UNICAST, 4, net.FlagUp | net.FlagLoopback, false},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			r := rtnetlink.RouteMessage{
++				Family: unix.AF_INET, Table: tt.lowTable, Type: tt.typ,
++				Attributes: rtnetlink.RouteAttributes{Table: tt.table, OutIface: tt.out},
++			}
++			if tt.name == "extended-table" {
++				r.Attributes.Gateway = net.ParseIP("192.168.1.1").To4()
++			}
++			b, err := r.MarshalBinary()
++			if err != nil {
++				t.Fatal(err)
++			}
++			got, err := magiskRouteResult([]netlink.Message{{Header: netlink.Header{Type: unix.RTM_NEWROUTE}, Data: b}},
++				func(idx int) (*net.Interface, error) {
++					return &net.Interface{Index: idx, Name: "mobile-test", Flags: tt.flags}, nil
++				})
++			if (err == nil) != tt.ok {
++				t.Fatalf("route %+v, err %v, want success %v", got, err, tt.ok)
++			}
++			if tt.ok && (got.Table != tt.table || got.InterfaceIndex != 4 || got.InterfaceName != "mobile-test") {
++				t.Fatalf("incorrect selected route: %+v", got)
++			}
++		})
++	}
++}
++
++func TestMagiskPolicyRouteChange(t *testing.T) {
++	v4 := magiskPolicyRoute{InterfaceIndex: 1, InterfaceName: "wifi-test", Table: 1024}
++	v6 := magiskPolicyRoute{InterfaceIndex: 2, InterfaceName: "mobile-test", Table: 1025}
++	snapshot := func(a, b magiskPolicyRoute) DefaultRouteDetails {
++		d, _ := magiskRouteSnapshot(func(dst netip.Addr) (magiskPolicyRoute, error) {
++			r := b
++			if dst.Is4() {
++				r = a
++			}
++			if r.InterfaceIndex == 0 {
++				return r, errNoDefaultRoute
++			}
++			return r, nil
++		})
++		return d
++	}
++	first := snapshot(v4, v6)
++	if first.InterfaceName != v4.InterfaceName || first.magiskRoutes[1] != v6 {
++		t.Fatalf("dual-stack snapshot: %+v", first)
++	}
++	if d := snapshot(magiskPolicyRoute{}, v6); d.InterfaceName != v6.InterfaceName {
++		t.Fatalf("IPv6-only snapshot: %+v", d)
++	}
++	if d := snapshot(magiskPolicyRoute{}, magiskPolicyRoute{}); d.InterfaceName != "" {
++		t.Fatalf("no route guessed: %+v", d)
++	}
++	state := func(d DefaultRouteDetails) *State {
++		return &State{
++			HaveV4: true, HaveV6: true, DefaultRouteInterface: d.InterfaceName, magiskRoutes: d.magiskRoutes,
++			Interface: map[string]Interface{
++				"wifi-test": {Interface: &net.Interface{Name: "wifi-test", Index: 1, Flags: net.FlagUp}},
++				"mobile-test": {Interface: &net.Interface{Name: "mobile-test", Index: 2, Flags: net.FlagUp}},
++			},
++		}
++	}
++	old := state(first)
++	v6.Table++
++	next := state(snapshot(v4, v6))
++	delta, err := NewChangeDelta(old, next, 0, false)
++	if err != nil || old.Equal(next) || !delta.MagiskPolicyRouteChanged || !delta.RebindLikelyRequired || delta.DefaultInterfaceChanged {
++		t.Fatalf("same-interface IPv6 policy change: %+v, %v", delta, err)
++	}
++	v4.Gateway = netip.MustParseAddr("192.168.1.1")
++	changedGateway := state(snapshot(v4, v6))
++	delta, err = NewChangeDelta(next, changedGateway, 0, false)
++	if err != nil || !delta.MagiskPolicyRouteChanged || !delta.RebindLikelyRequired {
++		t.Fatalf("gateway change: %+v, %v", delta, err)
++	}
++	delta, err = NewChangeDelta(next, next, 0, false)
++	if err != nil || !next.Equal(next) || delta.MagiskPolicyRouteChanged || delta.RebindLikelyRequired {
++		t.Fatalf("unchanged snapshot must not rebind: %+v, %v", delta, err)
++	}
++}
++
++func TestMagiskPolicyRuleNotifications(t *testing.T) {
++	bus := eventbus.New()
++	client := bus.Client("magisk-policy-test")
++	defer client.Close()
++	// Supply an actual rule header and preserve the existing delete publisher.
++	r := rtnetlink.RouteMessage{Family: unix.AF_INET, Table: 254}
++	b, err := r.MarshalBinary()
++	if err != nil {
++		t.Fatal(err)
++	}
++	c := nlConn{
++		logf: t.Logf,
++		rulesDeleted: eventbus.Publish[RuleDeleted](client),
++		buffered: []netlink.Message{
++			{Header: netlink.Header{Type: unix.RTM_NEWRULE}, Data: b},
++			{Header: netlink.Header{Type: unix.RTM_DELRULE}, Data: b},
++			{Header: netlink.Header{Type: unix.RTM_NEWLINK}},
++		},
++	}
++	for range 3 {
++		m, err := c.Receive()
++		if err != nil || m.ignore() {
++			t.Fatalf("rule/link notification must trigger a fresh snapshot: %v, %v", m, err)
++		}
++	}
++}
+diff --git a/net/netmon/netmon.go b/net/netmon/netmon.go
+--- a/net/netmon/netmon.go
++++ b/net/netmon/netmon.go
+@@ -118,6 +118,7 @@
+ 
+ 	// Computed Fields
+ 
++	MagiskPolicyRouteChanged    bool // a marked IPv4 or IPv6 route changed
+ 	DefaultInterfaceChanged     bool // whether default route interface changed
+ 	IsLessExpensive             bool // whether new state's default interface is less expensive than old.
+ 	HasPACOrProxyConfigChanged  bool // whether PAC/HTTP proxy config changed
+@@ -169,6 +170,7 @@
+ 	} else {
+ 		cd.AvailableProtocolsChanged = (cd.old.HaveV4 != cd.new.HaveV4) || (cd.old.HaveV6 != cd.new.HaveV6)
+ 		cd.DefaultInterfaceChanged = cd.old.DefaultRouteInterface != cd.new.DefaultRouteInterface
++		cd.MagiskPolicyRouteChanged = cd.old.magiskRoutes != cd.new.magiskRoutes
+ 		cd.IsLessExpensive = cd.old.IsExpensive && !cd.new.IsExpensive
+ 		cd.HasPACOrProxyConfigChanged = (cd.old.PAC != cd.new.PAC) || (cd.old.HTTPProxy != cd.new.HTTPProxy)
+ 		cd.InterfaceIPsChanged = cd.isInterestingInterfaceChange()
+@@ -199,6 +201,7 @@
+ 	cd.RebindLikelyRequired = (cd.old == nil ||
+ 		majorTimeJump ||
+ 		cd.DefaultInterfaceChanged ||
++		cd.MagiskPolicyRouteChanged ||
+ 		cd.InterfaceIPsChanged ||
+ 		cd.IsLessExpensive ||
+ 		cd.HasPACOrProxyConfigChanged ||
+@@ -227,6 +230,9 @@
+ 		}
+ 		if cd.DefaultInterfaceChanged {
+ 			reasons = append(reasons, "default-if-changed")
++		}
++		if cd.MagiskPolicyRouteChanged {
++			reasons = append(reasons, "marked-policy-route-changed")
+ 		}
+ 		if cd.InterfaceIPsChanged {
+ 			reasons = append(reasons, "ips-changed")
+@@ -590,6 +596,8 @@
+ 			}
+ 			// Keep retrying while we're not closed.
+ 			m.logf("error from link monitor: %v", err)
++			// A dropped notification can hide a policy-only change.
++			m.Poll()
+ 			time.Sleep(time.Second)
+ 			continue
+ 		}
+diff --git a/net/netmon/netmon_linux.go b/net/netmon/netmon_linux.go
+--- a/net/netmon/netmon_linux.go
++++ b/net/netmon/netmon_linux.go
+@@ -18,6 +18,9 @@
+ 	"tailscale.com/types/logger"
+ 	"tailscale.com/util/eventbus"
+ )
++
++// RTNLGRP_IPV6_RULE is group 19; the subscription API takes a bit mask.
++const magiskIPv6RuleGroup = 1 << (19 - 1)
+ 
+ var debugNetlinkMessages = envknob.RegisterBool("TS_DEBUG_NETLINK")
+ 
+@@ -64,7 +67,7 @@
+ 		// but all reachability would.
+ 		Groups: unix.RTMGRP_IPV4_IFADDR | unix.RTMGRP_IPV6_IFADDR |
+ 			unix.RTMGRP_IPV4_ROUTE | unix.RTMGRP_IPV6_ROUTE |
+-			unix.RTMGRP_IPV4_RULE, // no IPV6_RULE in x/sys/unix
++			unix.RTMGRP_IPV4_RULE | unix.RTMGRP_LINK | magiskIPv6RuleGroup,
+ 	})
+ 	if err != nil {
+ 		// Google Cloud Run does not implement NETLINK_ROUTE RTMGRP support
+@@ -182,6 +185,10 @@
+ 		src := netaddrIPPrefix(rmsg.Attributes.Src, rmsg.SrcLength)
+ 		dst := netaddrIPPrefix(rmsg.Attributes.Dst, rmsg.DstLength)
+ 		gw := netaddrIP(rmsg.Attributes.Gateway)
++
++		if magiskRouteTable(rmsg) == tsTable {
++			return ignoreMessage{}, nil
++		}
+ 
+ 		if msg.Header.Type == unix.RTM_NEWROUTE &&
+ 			(rmsg.Attributes.Table == 255 || rmsg.Attributes.Table == 254) &&
+@@ -215,7 +222,7 @@
+ 		}
+ 
+ 		nrm := &newRouteMessage{
+-			Table:   rmsg.Table,
++			Table:   magiskRouteTable(rmsg),
+ 			Src:     src,
+ 			Dst:     dst,
+ 			Gateway: gw,
+@@ -225,8 +232,9 @@
+ 		}
+ 		return nrm, nil
+ 	case unix.RTM_NEWRULE:
+-		// Probably ourselves adding it.
+-		return ignoreMessage{}, nil
++		// Android can change its selected network solely through policy rules.
++		// A snapshot comparison suppresses events that do not affect our route.
++		return unspecifiedMessage{}, nil
+ 	case unix.RTM_DELRULE:
+ 		// For https://github.com/tailscale/tailscale/issues/1591 where
+ 		// systemd-networkd deletes our rules.
+@@ -247,7 +255,7 @@
+ 		if debugNetlinkMessages() {
+ 			c.logf("%+v", rd)
+ 		}
+-		return ignoreMessage{}, nil
++		return unspecifiedMessage{}, nil
+ 	case unix.RTM_NEWLINK, unix.RTM_DELLINK:
+ 		// This is an unhandled message, but don't print an error.
+ 		// See https://github.com/tailscale/tailscale/issues/6806
+@@ -286,7 +294,7 @@
+ type newRouteMessage struct {
+ 	Src, Dst netip.Prefix
+ 	Gateway  netip.Addr
+-	Table    uint8
++	Table    uint32
+ }
+ 
+ const tsTable = 52
+diff --git a/net/netmon/state.go b/net/netmon/state.go
+--- a/net/netmon/state.go
++++ b/net/netmon/state.go
+@@ -287,6 +287,9 @@
+ 	// InterfaceIPs.
+ 	DefaultRouteInterface string
+ 
++	// magiskRoutes records advisory IPv4 and IPv6 kernel policy lookups.
++	magiskRoutes [2]magiskPolicyRoute
++
+ 	// HTTPProxy is the HTTP proxy to use, if any.
+ 	HTTPProxy string
+ 
+@@ -383,6 +386,7 @@
+ 		s.HaveV4 != s2.HaveV4 ||
+ 		s.IsExpensive != s2.IsExpensive ||
+ 		s.DefaultRouteInterface != s2.DefaultRouteInterface ||
++		s.magiskRoutes != s2.magiskRoutes ||
+ 		s.HTTPProxy != s2.HTTPProxy ||
+ 		s.PAC != s2.PAC {
+ 		return false
+@@ -470,6 +474,9 @@
+ 	}
+ 	if s.DefaultRouteInterface != s2.DefaultRouteInterface {
+ 		diffs = append(diffs, fmt.Sprintf("DefaultRoute: %q->%q", s.DefaultRouteInterface, s2.DefaultRouteInterface))
++	}
++	if s.magiskRoutes != s2.magiskRoutes {
++		diffs = append(diffs, "marked policy route changed")
+ 	}
+ 	if s.HTTPProxy != s2.HTTPProxy {
+ 		diffs = append(diffs, fmt.Sprintf("HTTPProxy: %q->%q", s.HTTPProxy, s2.HTTPProxy))
+@@ -621,6 +628,7 @@
+ 
+ 	dr, _ := DefaultRoute()
+ 	s.DefaultRouteInterface = dr.InterfaceName
++	s.magiskRoutes = dr.magiskRoutes
+ 
+ 	// Populate description (for Windows, primarily) if present.
+ 	if desc := dr.InterfaceDesc; desc != "" {
+@@ -867,6 +875,16 @@
+ 	return ret, nil
+ }
+ 
++// magiskPolicyRoute is a stable, comparable description of a route selected
++// by the kernel, not a request to bind or change routing.
++type magiskPolicyRoute struct {
++	InterfaceIndex int
++	InterfaceName string
++	Table uint32
++	Gateway netip.Addr
++	Source netip.Addr
++}
++
+ // DefaultRouteDetails are the details about a default route returned
+ // by DefaultRoute.
+ type DefaultRouteDetails struct {
+@@ -881,6 +899,8 @@
+ 	// InterfaceIndex is like net.Interface.Index.
+ 	// Zero means not populated.
+ 	InterfaceIndex int
++
++	magiskRoutes [2]magiskPolicyRoute
+ 
+ 	// TODO(bradfitz): break this out into v4-vs-v6 once that need arises.
+ }
+diff --git a/net/netns/magisk_network_test.go b/net/netns/magisk_network_test.go
+new file mode 100644
+--- /dev/null
++++ b/net/netns/magisk_network_test.go
+@@ -0,0 +1,60 @@
++//go:build linux && !android
++
++package netns
++
++import (
++	"errors"
++	"testing"
++
++	"golang.org/x/sys/unix"
++)
++
++type magiskRawConn struct {
++	controlErr error
++	calls int
++}
++
++func (c *magiskRawConn) Control(f func(uintptr)) error {
++	c.calls++
++	if c.controlErr != nil {
++		return c.controlErr
++	}
++	f(42)
++	return nil
++}
++func (*magiskRawConn) Read(func(uintptr) bool) error { panic("unexpected Read") }
++func (*magiskRawConn) Write(func(uintptr) bool) error { panic("unexpected Write") }
++
++func TestMagiskNetworkSocketControl(t *testing.T) {
++	c := new(magiskRawConn)
++	calls := 0
++	mark := func(fd uintptr) error {
++		if fd != 42 {
++			t.Fatalf("unexpected fd %v", fd)
++		}
++		calls++
++		if calls == 1 {
++			return unix.EPERM
++		}
++		return nil
++	}
++	if err := magiskSocketControl("127.0.0.1:1", c, mark, false); err != nil || c.calls != 0 {
++		t.Fatalf("localhost: %v, calls %d", err, c.calls)
++	}
++	if err := magiskSocketControl("198.51.100.1:1", c, mark, false); !errors.Is(err, unix.EPERM) {
++		t.Fatalf("privileged socket failed open: %v", err)
++	}
++	if err := magiskSocketControl("198.51.100.1:1", c, mark, false); err != nil || calls != 2 {
++		t.Fatalf("did not retry marking: %v, calls %d", err, calls)
++	}
++	if err := magiskSocketControl("[::]:1234", c, func(uintptr) error { return unix.EACCES }, true); err != nil {
++		t.Fatalf("unprivileged permission failure: %v", err)
++	}
++	if err := magiskSocketControl("[::]:1234", c, func(uintptr) error { return unix.EIO }, true); !errors.Is(err, unix.EIO) {
++		t.Fatalf("unexpected error ignored: %v", err)
++	}
++	c.controlErr = unix.EBADF
++	if err := magiskSocketControl("198.51.100.1:1", c, mark, true); !errors.Is(err, unix.EBADF) {
++		t.Fatalf("RawConn failure ignored: %v", err)
++	}
++}
+diff --git a/net/netns/netns_linux.go b/net/netns/netns_linux.go
+--- a/net/netns/netns_linux.go
++++ b/net/netns/netns_linux.go
+@@ -11,38 +11,30 @@
+ 	"log"
+ 	"net"
+ 	"os"
+-	"sync"
+ 	"syscall"
+ 
+ 	"golang.org/x/sys/unix"
+-	"tailscale.com/envknob"
+ 	"tailscale.com/net/netmon"
+ 	"tailscale.com/tsconst"
+ 	"tailscale.com/types/logger"
+ )
+ 
+-// socketMarkWorksOnce is the sync.Once & cached value for useSocketMark.
+-var socketMarkWorksOnce struct {
+-	sync.Once
+-	v bool
+-}
+-
+ // socketMarkWorks returns whether SO_MARK works.
+ func socketMarkWorks() bool {
+ 	addr, err := net.ResolveUDPAddr("udp", "127.0.0.1:1")
+ 	if err != nil {
+-		return true // unsure, returning true does the least harm.
++		return false
+ 	}
+ 
+ 	sConn, err := net.DialUDP("udp", nil, addr)
+ 	if err != nil {
+-		return true // unsure, return true
++		return false
+ 	}
+ 	defer sConn.Close()
+ 
+ 	rConn, err := sConn.SyscallConn()
+ 	if err != nil {
+-		return true // unsure, return true
++		return false
+ 	}
+ 
+ 	var sockErr error
+@@ -56,28 +48,10 @@
+ 	return true
+ }
+ 
+-var forceBindToDevice = envknob.RegisterBool("TS_FORCE_LINUX_BIND_TO_DEVICE")
+-
+-// UseSocketMark reports whether SO_MARK is in use.
+-// If it doesn't, we have to use SO_BINDTODEVICE on our sockets instead.
++// UseSocketMark reports whether SO_MARK is currently available.
++// Do not cache failures across network or capability changes.
+ func UseSocketMark() bool {
+-	if forceBindToDevice() {
+-		return false
+-	}
+-	socketMarkWorksOnce.Do(func() {
+-		socketMarkWorksOnce.v = socketMarkWorks()
+-	})
+-	return socketMarkWorksOnce.v
+-}
+-
+-// ignoreErrors returns true if we should ignore setsocketopt errors in
+-// this instance.
+-func ignoreErrors() bool {
+-	if os.Getuid() != 0 {
+-		// only root can manipulate these socket flags
+-		return true
+-	}
+-	return false
++	return socketMarkWorks()
+ }
+ 
+ func control(logger.Logf, *netmon.Monitor) func(network, address string, c syscall.RawConn) error {
+@@ -89,24 +63,23 @@
+ // It's intentionally the same signature as net.Dialer.Control
+ // and net.ListenConfig.Control.
+ func controlC(network, address string, c syscall.RawConn) error {
++	return magiskSocketControl(address, c, setBypassMark, os.Geteuid() != 0)
++}
++
++// Mark each new transport socket. Never substitute a guessed interface or
++// change Android's network-selection bits when marking fails. Root daemon
++// sockets fail closed; unprivileged CLI tools retain upstream best effort.
++func magiskSocketControl(address string, c syscall.RawConn, mark func(uintptr) error, unprivileged bool) error {
+ 	if isLocalhost(address) {
+-		// Don't bind to an interface for localhost connections.
+ 		return nil
+ 	}
+-
+ 	var sockErr error
+-	err := c.Control(func(fd uintptr) {
+-		if UseSocketMark() {
+-			sockErr = setBypassMark(fd)
+-		} else {
+-			sockErr = bindToDevice(fd)
+-		}
+-	})
+-	if err != nil {
++	if err := c.Control(func(fd uintptr) {
++		sockErr = mark(fd)
++	}); err != nil {
+ 		return fmt.Errorf("RawConn.Control on %T: %w", c, err)
+ 	}
+-	if sockErr != nil && ignoreErrors() {
+-		// TODO(bradfitz): maybe log once? probably too spammy for e.g. CLI tools like tailscale netcheck.
++	if unprivileged && (errors.Is(sockErr, unix.EPERM) || errors.Is(sockErr, unix.EACCES)) {
+ 		return nil
+ 	}
+ 	return sockErr
+@@ -131,21 +104,6 @@
+ 	}
+ 	if err := set(next); err != nil {
+ 		return fmt.Errorf("setting SO_MARK bypass: %w", err)
+-	}
+-	return nil
+-}
+-
+-func bindToDevice(fd uintptr) error {
+-	ifc, err := netmon.DefaultRouteInterface()
+-	if err != nil {
+-		// Make sure we bind to *some* interface,
+-		// or we could get a routing loop.
+-		// "lo" is always wrong, but if we don't have
+-		// a default route anyway, it doesn't matter.
+-		ifc = "lo"
+-	}
+-	if err := unix.SetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE, ifc); err != nil {
+-		return fmt.Errorf("setting SO_BINDTODEVICE: %w", err)
+ 	}
+ 	return nil
+ }

@@ -19,6 +19,7 @@
           ./patches/0006-dns-noop-os-configurator-on-android.patch
           ./patches/0007-router-lifecycle-regression.patch
           ./patches/0008-netns-preserve-socket-marks.patch
+          ./patches/0009-magisk-dynamic-network-selection.patch
         ];
         patchFlags = [ "-p1" "--fuzz=0" ];
         # Nixpkgs disables the full upstream suite; make our targeted
@@ -64,7 +65,8 @@
           command -v sleep
           command -v getent
           go test -count=1 -timeout=5m -run '^(TestSSHAuthFlow|TestSSHRecordingCancelsSessionsOnUploadFailure|TestMultipleRecorders|TestSSHRecordingNonInteractive|TestSSHSFTPRecording)$' ./ssh/tailssh
-          go test -count=1 -run '^(TestMagiskSocketMark|TestSocketMarkWorks)$' ./net/netns
+          go test -count=1 -run '^(TestMagiskSocketMark|TestMagiskNetworkSocketControl|TestSocketMarkWorks)$' ./net/netns
+          go test -count=1 -run '^(TestMagiskPolicyRouteRequest|TestMagiskPolicyRouteResult|TestMagiskPolicyRouteChange|TestMagiskPolicyRuleNotifications|TestIgnoreDuplicateNEWADDR|TestGoogleCloudRunDefaultRouteInterface|TestExtremelyLongProcNetRoute|TestAwsAppRunnerDefaultRouteInterface)$' ./net/netmon
           runHook postCheck
         '';
         nativeBuildInputs = prev.nativeBuildInputs ++ [ pkgs.nukeReferences ];
