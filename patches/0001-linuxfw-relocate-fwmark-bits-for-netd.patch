@@ -3,7 +3,8 @@ linuxfw: relocate fwmark bits to avoid Android netd
 In Android, netd owns the low 21 bits of the packet mark and bits
 29:31, so upstream's bits 16:23 collide with netd's netId/flag
 fields and short-circuit its per-network/per-uid policy. Move the
-Tailscale bits to 25:28, the upper half of netd's reserved byte.
+Tailscale bits to 25:28, the upper half of netd's reserved byte. Reserved does not guarantee
+preservation by Android or vendor rules; device validation is required.
 
 diff --git a/tsconst/linuxfw.go b/tsconst/linuxfw.go
 index 3a7a4cf..a0f1033 100644
@@ -82,11 +83,55 @@ index ad983fb..5eeff57 100644
  				// Rules already exist, skip adding
  				return nil
  			}
+diff --git a/util/linuxfw/iptables_runner_test.go b/util/linuxfw/iptables_runner_test.go
+--- a/util/linuxfw/iptables_runner_test.go
++++ b/util/linuxfw/iptables_runner_test.go
+@@ -366,24 +366,24 @@
+ func TestAddAndDelConnmarkSaveRule(t *testing.T) {
+ 	preroutingArgs := []string{
+ 		"-m", "conntrack",
+ 		"--ctstate", "ESTABLISHED,RELATED",
+ 		"-m", "connmark",
+-		"!", "--mark", "0x0/0xff0000",
++		"!", "--mark", "0x0/0x1e000000",
+ 		"-j", "CONNMARK",
+ 		"--restore-mark",
+-		"--nfmask", "0xff0000",
++		"--nfmask", "0x1e000000",
+-		"--ctmask", "0xff0000",
++		"--ctmask", "0x1e000000",
+ 	}
+ 
+ 	outputArgs := []string{
+ 		"-m", "conntrack",
+ 		"--ctstate", "NEW",
+ 		"-m", "mark",
+-		"!", "--mark", "0x0/0xff0000",
++		"!", "--mark", "0x0/0x1e000000",
+ 		"-j", "CONNMARK",
+ 		"--save-mark",
+-		"--nfmask", "0xff0000",
++		"--nfmask", "0x1e000000",
+-		"--ctmask", "0xff0000",
++		"--ctmask", "0x1e000000",
+ 	}
+ 
+ 	t.Run("with_ipv6", func(t *testing.T) {
 diff --git a/util/linuxfw/nftables_runner.go b/util/linuxfw/nftables_runner.go
 index dd09618..7f4699d 100644
 --- a/util/linuxfw/nftables_runner.go
 +++ b/util/linuxfw/nftables_runner.go
-@@ -2128,6 +2128,9 @@ func (n *nftablesRunner) DelStatefulRule(tunname string) error {
+@@ -663,6 +663,9 @@
+ func newNfTablesRunner(logf logger.Logf) (*nftablesRunner, error) {
++	if magiskIPTablesOnly {
++		return nil, fmt.Errorf("nftables disabled in Android Magisk build: unsafe connmark preservation")
++	}
+ 	conn, err := nftables.New()
+ 	if err != nil {
+ 		return nil, fmt.Errorf("nftables connection: %w", err)
+ 	}
+ 	return newNfTablesRunnerWithConn(logf, conn), nil
+@@ -2128,6 +2131,9 @@ func (n *nftablesRunner) DelStatefulRule(tunname string) error {
  // makeConnmarkRestoreExprs creates nftables expressions to restore mark from conntrack.
  // Implements: ct state established,related ct mark & 0xff0000 != 0 meta mark set ct mark & 0xff0000
  //
@@ -96,3 +141,16 @@ index dd09618..7f4699d 100644
  // LIMITATION: Unlike iptables CONNMARK --restore-mark with --nfmask, this implementation
  // overwrites non-Tailscale bits in the packet mark rather than merging them. This is a
  // fundamental limitation of the Linux kernel's nftables expression VM (not the Go library).
+diff --git a/util/linuxfw/magisk_firewall.go b/util/linuxfw/magisk_firewall.go
+new file mode 100644
+--- /dev/null
++++ b/util/linuxfw/magisk_firewall.go
+@@ -0,0 +1,8 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build linux
++
++package linuxfw
++
++const magiskIPTablesOnly = true
