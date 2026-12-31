@@ -13,4 +13,4 @@ jobs:
       - uses: actions/checkout@v4
       - uses: cachix/install-nix-action@v31
       - name: Build patched daemon and execute regression tests
-        run: nix build --no-update-lock-file --print-build-logs --option substitute false .#packages.aarch64-linux.tailscaled
+        run: nix build --no-update-lock-file --print-build-logs .#packages.aarch64-linux.tailscaled
