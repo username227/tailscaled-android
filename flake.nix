@@ -23,7 +23,7 @@
         doCheck = true;
         checkPhase = ''
           runHook preCheck
-          go test -count=1 -run '^TestMagiskAndroid' ./util/osuser
+          go test -count=1 -run '^TestMagiskAndroid' ./util/osuser ./ssh/tailssh
           runHook postCheck
         '';
         nativeBuildInputs = prev.nativeBuildInputs ++ [ pkgs.nukeReferences ];
