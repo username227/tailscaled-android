@@ -1,0 +1,1002 @@
+--- /dev/null
++++ b/cmd/tailscale/cli/magisk_socket_test.go
+@@ -0,0 +1,26 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build linux && !android
++
++package cli
++
++import "testing"
++
++func TestMagiskSocketOverride(t *testing.T) {
++	socket, only := localClient.Socket, localClient.UseSocketOnly
++	t.Cleanup(func() {
++		localClient.Socket = socket
++		localClient.UseSocketOnly = only
++	})
++	if want := "/data/adb/tailscale/tailscaled.sock"; socket != want {
++		t.Fatalf("default socket: got %q, want %q", socket, want)
++	}
++	root := newRootCmd(t)
++	if err := root.FlagSet.Parse([]string{"--socket=/tmp/explicit.sock"}); err != nil {
++		t.Fatal(err)
++	}
++	if localClient.Socket != "/tmp/explicit.sock" || !localClient.UseSocketOnly {
++		t.Fatalf("explicit socket was not selected exclusively: %q, %t", localClient.Socket, localClient.UseSocketOnly)
++	}
++}
+--- /dev/null
++++ b/cmd/tailscaled/magisk_paths_test.go
+@@ -0,0 +1,51 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build linux && !android
++
++package main
++
++import (
++	"flag"
++	"path/filepath"
++	"testing"
++
++	"tailscale.com/paths"
++)
++
++func TestMagiskStorageFlags(t *testing.T) {
++	saved := args
++	t.Cleanup(func() { args = saved })
++	for _, tc := range []struct {
++		name string
++		flags []string
++		wantState string
++		wantVarRoot string
++		wantSocket string
++	}{
++		{"state directory only", []string{"--statedir=/tmp/custom/tailscale"}, "/tmp/custom/tailscale/tailscaled.state", "/tmp/custom/tailscale", paths.DefaultTailscaledSocket()},
++		{"state file only", []string{"--state=/tmp/custom/tailscale/alternate.state"}, "/tmp/custom/tailscale/alternate.state", "/tmp/custom/tailscale", paths.DefaultTailscaledSocket()},
++		{"explicit state wins", []string{"--state=/tmp/state", "--statedir=/tmp/var", "--socket=/tmp/alternate.sock"}, "/tmp/state", "/tmp/var", "/tmp/alternate.sock"},
++		{"ephemeral", []string{"--state=mem:", "--socket=/tmp/ephemeral.sock"}, "mem:", "", "/tmp/ephemeral.sock"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			// Reset the real flag targets, including encryption.
++			args = saved
++			args.encryptState = boolFlag{}
++			fs := flag.NewFlagSet("tailscaled", flag.ContinueOnError)
++			registerStorageFlags(fs)
++			if err := fs.Parse(tc.flags); err != nil {
++				t.Fatal(err)
++			}
++			if got := statePathOrDefault(); got != tc.wantState {
++				t.Fatalf("state: got %q, want %q", got, tc.wantState)
++			}
++			if got := ipnServerOpts().VarRoot; got != tc.wantVarRoot {
++				t.Fatalf("VarRoot: got %q, want %q", got, tc.wantVarRoot)
++			}
++			if args.socketpath != tc.wantSocket || !filepath.IsAbs(args.socketpath) {
++				t.Fatalf("socket: got %q, want absolute %q", args.socketpath, tc.wantSocket)
++			}
++		})
++	}
++}
+--- a/cmd/tailscaled/tailscaled.go
++++ b/cmd/tailscaled/tailscaled.go
+@@ -197,6 +197,13 @@
+ // started by hookOutboundProxyListen.
+ type proxyStartFunc = func(logf logger.Logf, dialer *tsdial.Dialer)
+ 
++// registerStorageFlags registers the state and socket flags on the daemon flag set.
++func registerStorageFlags(fs *flag.FlagSet) {
++	fs.StringVar(&args.statepath, "state", "", "absolute path of state file; use 'kube:<secret-name>' to use Kubernetes secrets or 'arn:aws:ssm:...' to store in AWS SSM; use 'mem:' to not store state and register as an ephemeral node. If empty and --statedir is provided, the default is <statedir>/tailscaled.state. Default: "+paths.DefaultTailscaledStateFile())
++	fs.StringVar(&args.statedir, "statedir", "", "path to directory for storage of config state, TLS certs, temporary incoming Taildrop files, etc. If empty, it's derived from --state when possible.")
++	fs.StringVar(&args.socketpath, "socket", paths.DefaultTailscaledSocket(), "path of the service unix socket")
++}
++
+ func main() {
+ 	envknob.PanicIfAnyEnvCheckedInInit()
+ 	if shouldRunCLI() {
+@@ -215,12 +222,10 @@
+ 	}
+ 	flag.StringVar(&args.tunname, "tun", defaultTunName(), `tunnel interface name; use "userspace-networking" (beta) to not use TUN`)
+ 	flag.Var(flagtype.PortValue(&args.port, defaultPort()), "port", "UDP port to listen on for WireGuard and peer-to-peer traffic; 0 means automatically select")
+-	flag.StringVar(&args.statepath, "state", "", "absolute path of state file; use 'kube:<secret-name>' to use Kubernetes secrets or 'arn:aws:ssm:...' to store in AWS SSM; use 'mem:' to not store state and register as an ephemeral node. If empty and --statedir is provided, the default is <statedir>/tailscaled.state. Default: "+paths.DefaultTailscaledStateFile())
++	registerStorageFlags(flag.CommandLine)
+ 	if buildfeatures.HasTPM {
+ 		flag.Var(&args.encryptState, "encrypt-state", `encrypt the state file on disk; when not set encryption will be enabled if supported on this platform; uses TPM on Linux and Windows, on all other platforms this flag is not supported`)
+ 	}
+-	flag.StringVar(&args.statedir, "statedir", "", "path to directory for storage of config state, TLS certs, temporary incoming Taildrop files, etc. If empty, it's derived from --state when possible.")
+-	flag.StringVar(&args.socketpath, "socket", paths.DefaultTailscaledSocket(), "path of the service unix socket")
+ 	if runtime.GOOS == "windows" {
+ 		flag.Func("windows-mode", `how tailscaled is being run: "" (the default) is the Tailscale service or an administrator standing in for it, which must use the default --socket; "dev" is a developer running tailscaled by hand, which listens on \\.\pipe\tailscale-<user SID> by default and only accepts connections from that user`, func(s string) error {
+ 			args.windowsMode = tsconst.WindowsMode(s)
+--- a/wgengine/router/osrouter/router_linux.go
++++ b/wgengine/router/osrouter/router_linux.go
+@@ -77,6 +77,8 @@
+ 	ipRuleFixLimiter   *rate.Limiter
+ 
+ 	// Various feature checks for the network stack.
++	policyRules magiskRuleOps // per-router policy rule backend
++	writeSysctl func(string, string) error
+ 	ipRuleAvailable bool     // whether kernel was built with IP_MULTIPLE_TABLES
+ 	fwmaskWorksLazy opt.Bool // whether we can use 'ip rule...fwmark <mark>/<mask>'; set lazily
+ 
+@@ -129,6 +131,19 @@
+ }
+ 
+ func newUserspaceRouterAdvanced(logf logger.Logf, tunname string, netMon *netmon.Monitor, cmd commandRunner, health *health.Tracker, bus *eventbus.Bus) (router.Router, error) {
++	if forceIPCommand() {
++		return nil, errors.New("Android Magisk policy routing requires netlink; ip command fallback is disabled")
++	}
++	if _, ok := cmd.(osCommandRunner); !ok {
++		return nil, errors.New("Android Magisk policy routing requires netlink; ip command fallback is disabled")
++	}
++	return newUserspaceRouterWithPolicyOps(logf, tunname, netMon, cmd, health, bus, magiskNetlinkRules{}, writeSysctl)
++}
++
++// newUserspaceRouterWithPolicyOps separates policy routing from the command
++// runner used for simulated addresses and routes in tests. Production always
++// passes the real netlink backend through newUserspaceRouterAdvanced.
++func newUserspaceRouterWithPolicyOps(logf logger.Logf, tunname string, netMon *netmon.Monitor, cmd commandRunner, health *health.Tracker, bus *eventbus.Bus, ops magiskRuleOps, sysctl func(string, string) error) (router.Router, error) {
+ 	r := &linuxRouter{
+ 		logf:          logf,
+ 		tunname:       tunname,
+@@ -137,15 +152,17 @@
+ 		health:        health,
+ 
+ 		cmd: cmd,
++		policyRules: ops,
++		writeSysctl: sysctl,
+ 
+ 		ipRuleFixLimiter: rate.NewLimiter(rate.Every(5*time.Second), 10),
+ 		ipPolicyPrefBase: magiskRulePriority - 70,
+ 	}
+ 	r.interfaceV6Usable = func() bool { return interfaceV6UsableForTun(r.tunname) }
+-	if r.useIPCommand() {
+-		return nil, errors.New("Android Magisk policy routing requires netlink; ip command fallback is disabled")
+-	}
+-	if _, err := (magiskNetlinkRules{}).list(unix.AF_INET); err != nil {
++	if ops == nil {
++		return nil, errors.New("Android Magisk policy routing backend missing")
++	}
++	if _, err := ops.list(unix.AF_INET); err != nil {
+ 		return nil, fmt.Errorf("Android Magisk policy routing unavailable: %w", err)
+ 	}
+ 	r.ipRuleAvailable = true
+@@ -552,7 +569,7 @@
+ 		// connmark restore in mangle/PREROUTING is ineffective — rp_filter
+ 		// does its routing lookup with fwmark=0, ignoring the restored
+ 		// bypass mark, and drops reply packets as martians.
+-		if err := writeSysctl("net.ipv4.conf.all.src_valid_mark", "1"); err != nil {
++		if err := r.writeSysctl("net.ipv4.conf.all.src_valid_mark", "1"); err != nil {
+ 			r.logf("warning: failed to enable src_valid_mark: %v", err)
+ 		}
+ 	case r.connmarkEnabled || r.connmarkDirty:
+@@ -1378,7 +1395,7 @@
+ 		"net.ipv6.conf.all.forwarding": "1",
+ 	}
+ 	for k, v := range sysctls {
+-		if err := writeSysctl(k, v); err != nil {
++		if err := r.writeSysctl(k, v); err != nil {
+ 			r.logf("warning: %v", k, v, err)
+ 			continue
+ 		}
+@@ -1558,10 +1575,10 @@
+ 
+ // justAddIPRules reconciles the tagged policy rule without deleting a healthy rule.
+ func (r *linuxRouter) justAddIPRules() error {
+-	if !r.ipRuleAvailable || r.useIPCommand() {
++	if !r.ipRuleAvailable || r.policyRules == nil {
+ 		return errors.New("Android Magisk policy routing requires netlink")
+ 	}
+-	return reconcileMagiskFamilies(magiskNetlinkRules{}, true, r.getV6Available())
++	return reconcileMagiskFamilies(r.policyRules, true, r.getV6Available())
+ }
+ 
+ 
+@@ -1579,10 +1596,10 @@
+ // delIPRules removes the policy routing rules that avoid
+ // tailscaled routing loops, if it exists.
+ func (r *linuxRouter) delIPRules() error {
+-	if !r.ipRuleAvailable || r.useIPCommand() {
++	if !r.ipRuleAvailable || r.policyRules == nil {
+ 		return errors.New("Android Magisk policy routing requires netlink")
+ 	}
+-	return reconcileMagiskFamilies(magiskNetlinkRules{}, false, false)
++	return reconcileMagiskFamilies(r.policyRules, false, false)
+ }
+ 
+ 
+--- a/wgengine/router/osrouter/router_linux_test.go
++++ b/wgengine/router/osrouter/router_linux_test.go
+@@ -10,17 +10,17 @@
+ 	"net/netip"
+ 	"os"
+ 	"reflect"
+-	"regexp"
+ 	"slices"
+ 	"sort"
+ 	"strings"
+-	"sync"
+ 	"sync/atomic"
++	"time"
+ 	"testing"
+ 
+ 	"github.com/google/go-cmp/cmp"
+ 	"github.com/tailscale/netlink"
+ 	"github.com/tailscale/wireguard-go/tun"
++	"golang.org/x/sys/unix"
+ 	"go4.org/netipx"
+ 	"tailscale.com/health"
+ 	"tailscale.com/net/netmon"
+@@ -40,14 +40,10 @@
+ 
+ func TestRouterStates(t *testing.T) {
+ 	basic := `
+-ip rule add -4 pref 5210 fwmark 0x80000/0xff0000 table main
+-ip rule add -4 pref 5230 fwmark 0x80000/0xff0000 table default
+-ip rule add -4 pref 5250 fwmark 0x80000/0xff0000 type unreachable
+-ip rule add -4 pref 5270 table 52
+-ip rule add -6 pref 5210 fwmark 0x80000/0xff0000 table main
+-ip rule add -6 pref 5230 fwmark 0x80000/0xff0000 table default
+-ip rule add -6 pref 5250 fwmark 0x80000/0xff0000 type unreachable
+-ip rule add -6 pref 5270 table 52
++policy rule -4 priority 32766 table 254 protocol 2 exact false
++policy rule -4 priority 17500 table 52 protocol 99 exact true
++policy rule -6 priority 32766 table 254 protocol 2 exact false
++policy rule -6 priority 17500 table 52 protocol 99 exact true
+ `
+ 	states := []struct {
+ 		name string
+@@ -117,28 +113,28 @@
+ ip route add 100.100.100.100/32 dev tailscale0 table 52` + basic +
+ 				`v4/filter/FORWARD -j ts-forward
+ v4/filter/INPUT -j ts-input
+-v4/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
+-v4/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
++v4/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x08000000/0x1e000000
++v4/filter/ts-forward -m mark --mark 0x08000000/0x1e000000 -j ACCEPT
+ v4/filter/ts-forward -o tailscale0 -s 100.64.0.0/10 -j DROP
+ v4/filter/ts-forward -o tailscale0 -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
+ v4/filter/ts-forward -o tailscale0 -j ACCEPT
+ v4/filter/ts-input -i lo -s 100.101.102.104 -j ACCEPT
+ v4/filter/ts-input ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
+ v4/filter/ts-input ! -i tailscale0 -s 100.64.0.0/10 -j DROP
+-v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0x1e000000 -j CONNMARK --save-mark --nfmask 0x1e000000 --ctmask 0x1e000000
++v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0x1e000000 -j CONNMARK --restore-mark --nfmask 0x1e000000 --ctmask 0x1e000000
+ v4/nat/POSTROUTING -j ts-postrouting
+-v4/nat/ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE
++v4/nat/ts-postrouting -m mark --mark 0x08000000/0x1e000000 -j MASQUERADE
+ v6/filter/FORWARD -j ts-forward
+ v6/filter/INPUT -j ts-input
+-v6/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
+-v6/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
++v6/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x08000000/0x1e000000
++v6/filter/ts-forward -m mark --mark 0x08000000/0x1e000000 -j ACCEPT
+ v6/filter/ts-forward -o tailscale0 -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
+ v6/filter/ts-forward -o tailscale0 -j ACCEPT
+-v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0x1e000000 -j CONNMARK --save-mark --nfmask 0x1e000000 --ctmask 0x1e000000
++v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0x1e000000 -j CONNMARK --restore-mark --nfmask 0x1e000000 --ctmask 0x1e000000
+ v6/nat/POSTROUTING -j ts-postrouting
+-v6/nat/ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE
++v6/nat/ts-postrouting -m mark --mark 0x08000000/0x1e000000 -j MASQUERADE
+ `,
+ 		},
+ 		{
+@@ -158,26 +154,26 @@
+ ip route add 100.100.100.100/32 dev tailscale0 table 52` + basic +
+ 				`v4/filter/FORWARD -j ts-forward
+ v4/filter/INPUT -j ts-input
+-v4/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
+-v4/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
++v4/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x08000000/0x1e000000
++v4/filter/ts-forward -m mark --mark 0x08000000/0x1e000000 -j ACCEPT
+ v4/filter/ts-forward -o tailscale0 -s 100.64.0.0/10 -j DROP
+ v4/filter/ts-forward -o tailscale0 -j ACCEPT
+ v4/filter/ts-input -i lo -s 100.101.102.104 -j ACCEPT
+ v4/filter/ts-input ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
+ v4/filter/ts-input ! -i tailscale0 -s 100.64.0.0/10 -j DROP
+-v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0x1e000000 -j CONNMARK --save-mark --nfmask 0x1e000000 --ctmask 0x1e000000
++v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0x1e000000 -j CONNMARK --restore-mark --nfmask 0x1e000000 --ctmask 0x1e000000
+ v4/nat/POSTROUTING -j ts-postrouting
+-v4/nat/ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE
++v4/nat/ts-postrouting -m mark --mark 0x08000000/0x1e000000 -j MASQUERADE
+ v6/filter/FORWARD -j ts-forward
+ v6/filter/INPUT -j ts-input
+-v6/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
+-v6/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
++v6/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x08000000/0x1e000000
++v6/filter/ts-forward -m mark --mark 0x08000000/0x1e000000 -j ACCEPT
+ v6/filter/ts-forward -o tailscale0 -j ACCEPT
+-v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0x1e000000 -j CONNMARK --save-mark --nfmask 0x1e000000 --ctmask 0x1e000000
++v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0x1e000000 -j CONNMARK --restore-mark --nfmask 0x1e000000 --ctmask 0x1e000000
+ v6/nat/POSTROUTING -j ts-postrouting
+-v6/nat/ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE
++v6/nat/ts-postrouting -m mark --mark 0x08000000/0x1e000000 -j MASQUERADE
+ `,
+ 		},
+ 		{
+@@ -194,23 +190,23 @@
+ ip route add 100.100.100.100/32 dev tailscale0 table 52` + basic +
+ 				`v4/filter/FORWARD -j ts-forward
+ v4/filter/INPUT -j ts-input
+-v4/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
+-v4/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
++v4/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x08000000/0x1e000000
++v4/filter/ts-forward -m mark --mark 0x08000000/0x1e000000 -j ACCEPT
+ v4/filter/ts-forward -o tailscale0 -s 100.64.0.0/10 -j DROP
+ v4/filter/ts-forward -o tailscale0 -j ACCEPT
+ v4/filter/ts-input -i lo -s 100.101.102.104 -j ACCEPT
+ v4/filter/ts-input ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
+ v4/filter/ts-input ! -i tailscale0 -s 100.64.0.0/10 -j DROP
+-v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0x1e000000 -j CONNMARK --save-mark --nfmask 0x1e000000 --ctmask 0x1e000000
++v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0x1e000000 -j CONNMARK --restore-mark --nfmask 0x1e000000 --ctmask 0x1e000000
+ v4/nat/POSTROUTING -j ts-postrouting
+ v6/filter/FORWARD -j ts-forward
+ v6/filter/INPUT -j ts-input
+-v6/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
+-v6/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
++v6/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x08000000/0x1e000000
++v6/filter/ts-forward -m mark --mark 0x08000000/0x1e000000 -j ACCEPT
+ v6/filter/ts-forward -o tailscale0 -j ACCEPT
+-v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0x1e000000 -j CONNMARK --save-mark --nfmask 0x1e000000 --ctmask 0x1e000000
++v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0x1e000000 -j CONNMARK --restore-mark --nfmask 0x1e000000 --ctmask 0x1e000000
+ v6/nat/POSTROUTING -j ts-postrouting
+ `,
+ 		},
+@@ -231,23 +227,23 @@
+ ip route add 100.100.100.100/32 dev tailscale0 table 52` + basic +
+ 				`v4/filter/FORWARD -j ts-forward
+ v4/filter/INPUT -j ts-input
+-v4/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
+-v4/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
++v4/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x08000000/0x1e000000
++v4/filter/ts-forward -m mark --mark 0x08000000/0x1e000000 -j ACCEPT
+ v4/filter/ts-forward -o tailscale0 -s 100.64.0.0/10 -j DROP
+ v4/filter/ts-forward -o tailscale0 -j ACCEPT
+ v4/filter/ts-input -i lo -s 100.101.102.104 -j ACCEPT
+ v4/filter/ts-input ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
+ v4/filter/ts-input ! -i tailscale0 -s 100.64.0.0/10 -j DROP
+-v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0x1e000000 -j CONNMARK --save-mark --nfmask 0x1e000000 --ctmask 0x1e000000
++v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0x1e000000 -j CONNMARK --restore-mark --nfmask 0x1e000000 --ctmask 0x1e000000
+ v4/nat/POSTROUTING -j ts-postrouting
+ v6/filter/FORWARD -j ts-forward
+ v6/filter/INPUT -j ts-input
+-v6/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
+-v6/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
++v6/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x08000000/0x1e000000
++v6/filter/ts-forward -m mark --mark 0x08000000/0x1e000000 -j ACCEPT
+ v6/filter/ts-forward -o tailscale0 -j ACCEPT
+-v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0x1e000000 -j CONNMARK --save-mark --nfmask 0x1e000000 --ctmask 0x1e000000
++v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0x1e000000 -j CONNMARK --restore-mark --nfmask 0x1e000000 --ctmask 0x1e000000
+ v6/nat/POSTROUTING -j ts-postrouting
+ `,
+ 		},
+@@ -265,23 +261,23 @@
+ ip route add 100.100.100.100/32 dev tailscale0 table 52` + basic +
+ 				`v4/filter/FORWARD -j ts-forward
+ v4/filter/INPUT -j ts-input
+-v4/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
+-v4/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
++v4/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x08000000/0x1e000000
++v4/filter/ts-forward -m mark --mark 0x08000000/0x1e000000 -j ACCEPT
+ v4/filter/ts-forward -o tailscale0 -s 100.64.0.0/10 -j DROP
+ v4/filter/ts-forward -o tailscale0 -j ACCEPT
+ v4/filter/ts-input -i lo -s 100.101.102.104 -j ACCEPT
+ v4/filter/ts-input ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
+ v4/filter/ts-input ! -i tailscale0 -s 100.64.0.0/10 -j DROP
+-v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0x1e000000 -j CONNMARK --save-mark --nfmask 0x1e000000 --ctmask 0x1e000000
++v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0x1e000000 -j CONNMARK --restore-mark --nfmask 0x1e000000 --ctmask 0x1e000000
+ v4/nat/POSTROUTING -j ts-postrouting
+ v6/filter/FORWARD -j ts-forward
+ v6/filter/INPUT -j ts-input
+-v6/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
+-v6/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
++v6/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x08000000/0x1e000000
++v6/filter/ts-forward -m mark --mark 0x08000000/0x1e000000 -j ACCEPT
+ v6/filter/ts-forward -o tailscale0 -j ACCEPT
+-v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0x1e000000 -j CONNMARK --save-mark --nfmask 0x1e000000 --ctmask 0x1e000000
++v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0x1e000000 -j CONNMARK --restore-mark --nfmask 0x1e000000 --ctmask 0x1e000000
+ v6/nat/POSTROUTING -j ts-postrouting
+ `,
+ 		},
+@@ -298,15 +294,15 @@
+ ip addr add 100.101.102.104/10 dev tailscale0
+ ip route add 10.0.0.0/8 dev tailscale0 table 52
+ ip route add 100.100.100.100/32 dev tailscale0 table 52` + basic +
+-				`v4/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
+-v4/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
++				`v4/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x08000000/0x1e000000
++v4/filter/ts-forward -m mark --mark 0x08000000/0x1e000000 -j ACCEPT
+ v4/filter/ts-forward -o tailscale0 -s 100.64.0.0/10 -j DROP
+ v4/filter/ts-forward -o tailscale0 -j ACCEPT
+ v4/filter/ts-input -i lo -s 100.101.102.104 -j ACCEPT
+ v4/filter/ts-input ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
+ v4/filter/ts-input ! -i tailscale0 -s 100.64.0.0/10 -j DROP
+-v6/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
+-v6/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
++v6/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x08000000/0x1e000000
++v6/filter/ts-forward -m mark --mark 0x08000000/0x1e000000 -j ACCEPT
+ v6/filter/ts-forward -o tailscale0 -j ACCEPT
+ `,
+ 		},
+@@ -324,23 +320,23 @@
+ ip route add 100.100.100.100/32 dev tailscale0 table 52` + basic +
+ 				`v4/filter/FORWARD -j ts-forward
+ v4/filter/INPUT -j ts-input
+-v4/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
+-v4/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
++v4/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x08000000/0x1e000000
++v4/filter/ts-forward -m mark --mark 0x08000000/0x1e000000 -j ACCEPT
+ v4/filter/ts-forward -o tailscale0 -s 100.64.0.0/10 -j DROP
+ v4/filter/ts-forward -o tailscale0 -j ACCEPT
+ v4/filter/ts-input -i lo -s 100.101.102.104 -j ACCEPT
+ v4/filter/ts-input ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
+ v4/filter/ts-input ! -i tailscale0 -s 100.64.0.0/10 -j DROP
+-v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0x1e000000 -j CONNMARK --save-mark --nfmask 0x1e000000 --ctmask 0x1e000000
++v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0x1e000000 -j CONNMARK --restore-mark --nfmask 0x1e000000 --ctmask 0x1e000000
+ v4/nat/POSTROUTING -j ts-postrouting
+ v6/filter/FORWARD -j ts-forward
+ v6/filter/INPUT -j ts-input
+-v6/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
+-v6/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
++v6/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x08000000/0x1e000000
++v6/filter/ts-forward -m mark --mark 0x08000000/0x1e000000 -j ACCEPT
+ v6/filter/ts-forward -o tailscale0 -j ACCEPT
+-v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0x1e000000 -j CONNMARK --save-mark --nfmask 0x1e000000 --ctmask 0x1e000000
++v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0x1e000000 -j CONNMARK --restore-mark --nfmask 0x1e000000 --ctmask 0x1e000000
+ v6/nat/POSTROUTING -j ts-postrouting
+ `,
+ 		},
+@@ -360,23 +356,23 @@
+ ip route add throw 10.0.0.0/8 table 52` + basic +
+ 				`v4/filter/FORWARD -j ts-forward
+ v4/filter/INPUT -j ts-input
+-v4/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
+-v4/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
++v4/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x08000000/0x1e000000
++v4/filter/ts-forward -m mark --mark 0x08000000/0x1e000000 -j ACCEPT
+ v4/filter/ts-forward -o tailscale0 -s 100.64.0.0/10 -j DROP
+ v4/filter/ts-forward -o tailscale0 -j ACCEPT
+ v4/filter/ts-input -i lo -s 100.101.102.104 -j ACCEPT
+ v4/filter/ts-input ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
+ v4/filter/ts-input ! -i tailscale0 -s 100.64.0.0/10 -j DROP
+-v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0x1e000000 -j CONNMARK --save-mark --nfmask 0x1e000000 --ctmask 0x1e000000
++v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0x1e000000 -j CONNMARK --restore-mark --nfmask 0x1e000000 --ctmask 0x1e000000
+ v4/nat/POSTROUTING -j ts-postrouting
+ v6/filter/FORWARD -j ts-forward
+ v6/filter/INPUT -j ts-input
+-v6/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
+-v6/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
++v6/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x08000000/0x1e000000
++v6/filter/ts-forward -m mark --mark 0x08000000/0x1e000000 -j ACCEPT
+ v6/filter/ts-forward -o tailscale0 -j ACCEPT
+-v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0x1e000000 -j CONNMARK --save-mark --nfmask 0x1e000000 --ctmask 0x1e000000
++v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0x1e000000 -j CONNMARK --restore-mark --nfmask 0x1e000000 --ctmask 0x1e000000
+ v6/nat/POSTROUTING -j ts-postrouting
+ `,
+ 		},
+@@ -411,26 +407,26 @@
+ ip route add 100.100.100.100/32 dev tailscale0 table 52` + basic +
+ 				`v4/filter/FORWARD -j ts-forward
+ v4/filter/INPUT -j ts-input
+-v4/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
+-v4/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
++v4/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x08000000/0x1e000000
++v4/filter/ts-forward -m mark --mark 0x08000000/0x1e000000 -j ACCEPT
+ v4/filter/ts-forward -o tailscale0 -s 100.64.0.0/10 -j DROP
+ v4/filter/ts-forward -o tailscale0 -j ACCEPT
+ v4/filter/ts-input -i lo -s 100.101.102.104 -j ACCEPT
+ v4/filter/ts-input ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
+ v4/filter/ts-input ! -i tailscale0 -s 100.64.0.0/10 -j DROP
+-v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0x1e000000 -j CONNMARK --save-mark --nfmask 0x1e000000 --ctmask 0x1e000000
++v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0x1e000000 -j CONNMARK --restore-mark --nfmask 0x1e000000 --ctmask 0x1e000000
+ v4/nat/POSTROUTING -j ts-postrouting
+-v4/nat/ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE
++v4/nat/ts-postrouting -m mark --mark 0x08000000/0x1e000000 -j MASQUERADE
+ v6/filter/FORWARD -j ts-forward
+ v6/filter/INPUT -j ts-input
+-v6/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
+-v6/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
++v6/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x08000000/0x1e000000
++v6/filter/ts-forward -m mark --mark 0x08000000/0x1e000000 -j ACCEPT
+ v6/filter/ts-forward -o tailscale0 -j ACCEPT
+-v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0x1e000000 -j CONNMARK --save-mark --nfmask 0x1e000000 --ctmask 0x1e000000
++v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0x1e000000 -j CONNMARK --restore-mark --nfmask 0x1e000000 --ctmask 0x1e000000
+ v6/nat/POSTROUTING -j ts-postrouting
+-v6/nat/ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE
++v6/nat/ts-postrouting -m mark --mark 0x08000000/0x1e000000 -j MASQUERADE
+ `,
+ 		},
+ 		{
+@@ -448,26 +444,26 @@
+ ip route add 100.100.100.100/32 dev tailscale0 table 52` + basic +
+ 				`v4/filter/FORWARD -j ts-forward
+ v4/filter/INPUT -j ts-input
+-v4/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
+-v4/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
++v4/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x08000000/0x1e000000
++v4/filter/ts-forward -m mark --mark 0x08000000/0x1e000000 -j ACCEPT
+ v4/filter/ts-forward -o tailscale0 -s 100.64.0.0/10 -j DROP
+ v4/filter/ts-forward -o tailscale0 -j ACCEPT
+ v4/filter/ts-input -i lo -s 100.101.102.104 -j ACCEPT
+ v4/filter/ts-input ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
+ v4/filter/ts-input ! -i tailscale0 -s 100.64.0.0/10 -j DROP
+-v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0x1e000000 -j CONNMARK --save-mark --nfmask 0x1e000000 --ctmask 0x1e000000
++v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0x1e000000 -j CONNMARK --restore-mark --nfmask 0x1e000000 --ctmask 0x1e000000
+ v4/nat/POSTROUTING -j ts-postrouting
+-v4/nat/ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE
++v4/nat/ts-postrouting -m mark --mark 0x08000000/0x1e000000 -j MASQUERADE
+ v6/filter/FORWARD -j ts-forward
+ v6/filter/INPUT -j ts-input
+-v6/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
+-v6/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
++v6/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x08000000/0x1e000000
++v6/filter/ts-forward -m mark --mark 0x08000000/0x1e000000 -j ACCEPT
+ v6/filter/ts-forward -o tailscale0 -j ACCEPT
+-v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0x1e000000 -j CONNMARK --save-mark --nfmask 0x1e000000 --ctmask 0x1e000000
++v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0x1e000000 -j CONNMARK --restore-mark --nfmask 0x1e000000 --ctmask 0x1e000000
+ v6/nat/POSTROUTING -j ts-postrouting
+-v6/nat/ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE
++v6/nat/ts-postrouting -m mark --mark 0x08000000/0x1e000000 -j MASQUERADE
+ `,
+ 		},
+ 		{
+@@ -486,28 +482,28 @@
+ ip route add 100.100.100.100/32 dev tailscale0 table 52` + basic +
+ 				`v4/filter/FORWARD -j ts-forward
+ v4/filter/INPUT -j ts-input
+-v4/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
+-v4/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
++v4/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x08000000/0x1e000000
++v4/filter/ts-forward -m mark --mark 0x08000000/0x1e000000 -j ACCEPT
+ v4/filter/ts-forward -o tailscale0 -s 100.64.0.0/10 -j DROP
+ v4/filter/ts-forward -o tailscale0 -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
+ v4/filter/ts-forward -o tailscale0 -j ACCEPT
+ v4/filter/ts-input -i lo -s 100.101.102.104 -j ACCEPT
+ v4/filter/ts-input ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
+ v4/filter/ts-input ! -i tailscale0 -s 100.64.0.0/10 -j DROP
+-v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0x1e000000 -j CONNMARK --save-mark --nfmask 0x1e000000 --ctmask 0x1e000000
++v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0x1e000000 -j CONNMARK --restore-mark --nfmask 0x1e000000 --ctmask 0x1e000000
+ v4/nat/POSTROUTING -j ts-postrouting
+-v4/nat/ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE
++v4/nat/ts-postrouting -m mark --mark 0x08000000/0x1e000000 -j MASQUERADE
+ v6/filter/FORWARD -j ts-forward
+ v6/filter/INPUT -j ts-input
+-v6/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
+-v6/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
++v6/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x08000000/0x1e000000
++v6/filter/ts-forward -m mark --mark 0x08000000/0x1e000000 -j ACCEPT
+ v6/filter/ts-forward -o tailscale0 -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
+ v6/filter/ts-forward -o tailscale0 -j ACCEPT
+-v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0x1e000000 -j CONNMARK --save-mark --nfmask 0x1e000000 --ctmask 0x1e000000
++v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0x1e000000 -j CONNMARK --restore-mark --nfmask 0x1e000000 --ctmask 0x1e000000
+ v6/nat/POSTROUTING -j ts-postrouting
+-v6/nat/ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE
++v6/nat/ts-postrouting -m mark --mark 0x08000000/0x1e000000 -j MASQUERADE
+ `,
+ 		},
+ 	}
+@@ -523,18 +519,24 @@
+ 
+ 	fake := NewFakeOS(t)
+ 	ht := health.NewTracker(bus)
+-	router, err := newUserspaceRouterAdvanced(t.Logf, "tailscale0", mon, fake, ht, bus)
++	router, err := newUserspaceRouterWithPolicyOps(t.Logf, "tailscale0", mon, fake, ht, bus, fake.policy, fake.writeSysctl)
++	if err != nil {
++		t.Fatalf("failed to create router: %v", err)
++	}
+ 	router.(*linuxRouter).nfr = fake.nfr
+ 	// Don't consult the live /proc for the tun's IPv6 state in tests; the
+ 	// fake netfilter runner's HasIPV6 (noV6) is the authoritative v6 signal
+ 	// here. See #20447.
+ 	router.(*linuxRouter).interfaceV6Usable = func() bool { return true }
+-	if err != nil {
+-		t.Fatalf("failed to create router: %v", err)
+-	}
+ 	if err := router.Up(); err != nil {
+ 		t.Fatalf("failed to up router: %v", err)
+ 	}
++
++	defer func() {
++		if err := router.Close(); err != nil {
++			t.Error(err)
++		}
++	}()
+ 
+ 	testState := func(t *testing.T, i int) {
+ 		t.Helper()
+@@ -542,7 +544,7 @@
+ 			t.Fatalf("failed to set router config: %v", err)
+ 		}
+ 		got := fake.String()
+-		want := adjustFwmask(t, strings.TrimSpace(states[i].want))
++		want := strings.TrimSpace(states[i].want)
+ 		if diff := cmp.Diff(got, want); diff != "" {
+ 			t.Fatalf("unexpected OS state (-got+want):\n%s", diff)
+ 		}
+@@ -938,7 +940,7 @@
+ func (n *fakeIPTablesRunner) AddConnmarkSaveRule() error {
+ 	n.addConnmarkSaveCalls++
+ 	// PREROUTING rule: restore mark from conntrack
+-	prerouteRule := "-m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000"
++	prerouteRule := "-m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0x1e000000 -j CONNMARK --restore-mark --nfmask 0x1e000000 --ctmask 0x1e000000"
+ 	for _, ipt := range []map[string][]string{n.ipt4, n.ipt6} {
+ 		if err := insertRule(n, ipt, "mangle/PREROUTING", prerouteRule); err != nil {
+ 			return err
+@@ -946,7 +948,7 @@
+ 	}
+ 
+ 	// OUTPUT rule: save mark to conntrack for NEW connections
+-	outputRule := "-m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000"
++	outputRule := "-m conntrack --ctstate NEW -m mark ! --mark 0x0/0x1e000000 -j CONNMARK --save-mark --nfmask 0x1e000000 --ctmask 0x1e000000"
+ 	for _, ipt := range []map[string][]string{n.ipt4, n.ipt6} {
+ 		if err := insertRule(n, ipt, "mangle/OUTPUT", outputRule); err != nil {
+ 			return err
+@@ -956,12 +958,12 @@
+ }
+ 
+ func (n *fakeIPTablesRunner) DelConnmarkSaveRule() error {
+-	prerouteRule := "-m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000"
++	prerouteRule := "-m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0x1e000000 -j CONNMARK --restore-mark --nfmask 0x1e000000 --ctmask 0x1e000000"
+ 	for _, ipt := range []map[string][]string{n.ipt4, n.ipt6} {
+ 		deleteRule(n, ipt, "mangle/PREROUTING", prerouteRule) // ignore errors
+ 	}
+ 
+-	outputRule := "-m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000"
++	outputRule := "-m conntrack --ctstate NEW -m mark ! --mark 0x0/0x1e000000 -j CONNMARK --save-mark --nfmask 0x1e000000 --ctmask 0x1e000000"
+ 	for _, ipt := range []map[string][]string{n.ipt4, n.ipt6} {
+ 		deleteRule(n, ipt, "mangle/OUTPUT", outputRule) // ignore errors
+ 	}
+@@ -1023,16 +1025,30 @@
+ 	ips    []string
+ 	routes []string
+ 	rules  []string
++	policy *fakeMagiskRules
+ 	// This test tests on the router level, so we will not bother
+ 	// with using iptables or nftables, chose the simpler one.
+ 	nfr linuxfw.NetfilterRunner
+ }
++
++// A stock kernel dump includes at least the main-table rule with a protocol
++// attribute. The owned rule must not be installed into an untaggable dump.
++var fakeKernelRule = magiskRuleEntry{priority: 32766, table: 254, protocol: 2, tagSupported: true}
+ 
+ func NewFakeOS(t *testing.T) *fakeOS {
+ 	return &fakeOS{
+ 		t:   t,
+ 		nfr: newIPTablesRunner(t),
+-	}
++		policy: &fakeMagiskRules{entries: map[int][]magiskRuleEntry{
++			unix.AF_INET: {fakeKernelRule},
++			unix.AF_INET6: {fakeKernelRule},
++		}, owned: magiskTestEntry(t, unix.AF_INET)},
++	}
++}
++
++// Tests must never write host sysctls.
++func (o *fakeOS) writeSysctl(key, value string) error {
++	return nil
+ }
+ 
+ var errExec = errors.New("execution failed")
+@@ -1055,6 +1071,12 @@
+ 
+ 	for _, rule := range o.rules {
+ 		fmt.Fprintf(&b, "ip rule add %s\n", rule)
++	}
++
++	for i, family := range []int{unix.AF_INET, unix.AF_INET6} {
++		for _, rule := range o.policy.entries[family] {
++			fmt.Fprintf(&b, "policy rule -%d priority %d table %d protocol %d exact %t\n", 4+2*i, rule.priority, rule.table, rule.protocol, rule.exact)
++		}
+ 	}
+ 
+ 	var chains []string
+@@ -1124,7 +1146,7 @@
+ 	case "route":
+ 		ls = &o.routes
+ 	case "rule":
+-		ls = &o.rules
++		return unexpected()
+ 	default:
+ 		return unexpected()
+ 	}
+@@ -1279,23 +1301,37 @@
+ }
+ 
+ func TestRuleDeletedEvent(t *testing.T) {
+-	fake := NewFakeOS(t)
+-	lt, bus := newLinuxRootTest(t)
+-	lt.r.nfr = fake.nfr
+-	defer lt.Close()
+-	event := netmon.RuleDeleted{
+-		Table:    52,
+-		Priority: 5210,
++	r, fake, bus := newTestLinuxRouterWithBus(t)
++	vendor := magiskRuleEntry{priority: 16000, table: 1003, tagSupported: true}
++	fake.policy.entries[unix.AF_INET] = []magiskRuleEntry{vendor}
++	// A foreign rule deletion must not schedule restoration.
++	r.onIPRuleDeleted(52, 5210)
++	r.onIPRuleDeleted(51, magiskRulePriority)
++	if r.ruleRestorePending.Load() {
++		t.Fatal("foreign deletion scheduled restoration")
+ 	}
+ 	tw := eventbustest.NewWatcher(t, bus)
+-
+-	t.Logf("Value before: %t", lt.r.ruleRestorePending.Load())
+-	if lt.r.ruleRestorePending.Load() {
+-		t.Errorf("rule deletion already ongoing")
+-	}
+ 	injector := eventbustest.NewInjector(t, bus)
+-	eventbustest.Inject(injector, event)
++	eventbustest.Inject(injector, netmon.RuleDeleted{Table: 52, Priority: magiskRulePriority})
+ 	eventbustest.Expect(tw, eventbustest.Type[AddIPRules]())
++	// The signal means a timer was scheduled, not that restoration completed.
++	deadline := time.Now().Add(5 * time.Second)
++	for {
++		r.mu.Lock()
++		got := slices.Clone(fake.policy.entries[unix.AF_INET])
++		pending := r.ruleRestorePending.Load()
++		r.mu.Unlock()
++		if !pending {
++			if !slices.Equal(got, []magiskRuleEntry{vendor, fake.policy.owned}) {
++				t.Fatalf("restoration failed or altered foreign rule: %v", got)
++			}
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatal("timed out waiting for policy restoration")
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
+ }
+ 
+ func TestDelRouteIdempotent(t *testing.T) {
+@@ -1327,32 +1363,42 @@
+ }
+ 
+ func TestAddRemoveRules(t *testing.T) {
+-	fake := NewFakeOS(t)
+-	lt, _ := newLinuxRootTest(t)
+-	lt.r.nfr = fake.nfr
+-	defer lt.Close()
+-	r := lt.r
+-
+-	step := func(name string, f func() error) {
+-		t.Logf("Doing %v ...", name)
+-		if err := f(); err != nil {
+-			t.Fatalf("%s: %v", name, err)
+-		}
+-		rules, err := netlink.RuleList(netlink.FAMILY_ALL)
+-		if err != nil {
++	r, fake := newTestLinuxRouter(t)
++	vendor := magiskRuleEntry{priority: 16000, table: 1003, tagSupported: true}
++	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
++		fake.policy.entries[family] = append([]magiskRuleEntry{vendor}, fake.policy.entries[family]...)
++	}
++	check := func(wantOwned bool) {
++		t.Helper()
++		want := []magiskRuleEntry{vendor, fakeKernelRule}
++		if wantOwned {
++			want = append(want, fake.policy.owned)
++		}
++		for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
++			if got := fake.policy.entries[family]; !slices.Equal(got, want) {
++				t.Fatalf("family %d: got %v, want %v", family, got, want)
++			}
++		}
++	}
++	check(true)
++	before := fake.policy.changes
++	if err := r.justAddIPRules(); err != nil {
++		t.Fatal(err)
++	}
++	check(true)
++	if fake.policy.changes != before {
++		t.Fatal("healthy policy rule was rewritten")
++	}
++	for range 2 {
++		if err := r.delIPRules(); err != nil {
+ 			t.Fatal(err)
+ 		}
+-		for _, r := range rules {
+-			if r.Priority >= 5000 && r.Priority <= 5999 {
+-				t.Logf("Rule: %+v", r)
+-			}
+-		}
+-	}
+-
+-	step("init_del_and_add", r.addIPRules)
+-	step("dup_add", r.justAddIPRules)
+-	step("del", r.delIPRules)
+-	step("dup_del", r.delIPRules)
++		check(false)
++	}
++	if err := r.addIPRules(); err != nil {
++		t.Fatal(err)
++	}
++	check(true)
+ }
+ 
+ func TestDebugListLinks(t *testing.T) {
+@@ -1518,26 +1564,6 @@
+ 	}
+ }
+ 
+-var (
+-	fwmaskSupported     bool
+-	fwmaskSupportedOnce sync.Once
+-	fwmaskAdjustRe      = regexp.MustCompile(`(?m)(fwmark 0x[0-9a-f]+)/0x[0-9a-f]+`)
+-)
+-
+-// adjustFwmask removes the "/0xmask" string from fwmask stanzas if the
+-// installed 'ip' binary does not support that format.
+-func adjustFwmask(t *testing.T, s string) string {
+-	t.Helper()
+-	fwmaskSupportedOnce.Do(func() {
+-		fwmaskSupported, _ = ipCmdSupportsFwmask()
+-	})
+-	if fwmaskSupported {
+-		return s
+-	}
+-
+-	return fwmaskAdjustRe.ReplaceAllString(s, "$1")
+-}
+-
+ func TestIPRulesForUBNT(t *testing.T) {
+ 	// Override the global getDistroFunc
+ 	getDistroFunc = func() distro.Distro {
+@@ -1617,7 +1643,7 @@
+ 
+ 	fake := NewFakeOS(t)
+ 	ht := health.NewTracker(bus)
+-	r, err := newUserspaceRouterAdvanced(logger.Discard, "tailscale0", mon, fake, ht, bus)
++	r, err := newUserspaceRouterWithPolicyOps(logger.Discard, "tailscale0", mon, fake, ht, bus, fake.policy, fake.writeSysctl)
+ 	if err != nil {
+ 		t.Fatalf("newUserspaceRouterAdvanced: %v", err)
+ 	}
+@@ -1656,6 +1682,12 @@
+ // ready for Set, mirroring TestSetSkipsNetfilterAddonsWhenSetupFails.
+ func newTestLinuxRouter(t *testing.T) (*linuxRouter, *fakeOS) {
+ 	t.Helper()
++	r, fake, _ := newTestLinuxRouterWithBus(t)
++	return r, fake
++}
++
++func newTestLinuxRouterWithBus(t *testing.T) (*linuxRouter, *fakeOS, *eventbus.Bus) {
++	t.Helper()
+ 	bus := eventbus.New()
+ 	t.Cleanup(bus.Close)
+ 	mon, err := netmon.New(bus, logger.Discard)
+@@ -1667,7 +1699,7 @@
+ 
+ 	fake := NewFakeOS(t)
+ 	ht := health.NewTracker(bus)
+-	r, err := newUserspaceRouterAdvanced(logger.Discard, "tailscale0", mon, fake, ht, bus)
++	r, err := newUserspaceRouterWithPolicyOps(logger.Discard, "tailscale0", mon, fake, ht, bus, fake.policy, fake.writeSysctl)
+ 	if err != nil {
+ 		t.Fatalf("newUserspaceRouterAdvanced: %v", err)
+ 	}
+@@ -1679,8 +1711,14 @@
+ 	if err := lr.Up(); err != nil {
+ 		t.Fatalf("Up: %v", err)
+ 	}
+-	t.Cleanup(func() { lr.Close() })
+-	return lr, fake
++	t.Cleanup(func() {
++		if !lr.closed.Load() {
++			if err := lr.Close(); err != nil {
++				t.Error(err)
++			}
++		}
++	})
++	return lr, fake, bus
+ }
+ 
+ // TestSetRemovesOrphanedTailscaleAddrs verifies that Set removes Tailscale-range
+@@ -2112,3 +2150,63 @@
+ 		t.Errorf("non-Tailscale CGNAT addr on eth0 was wrongly removed; ips=%q", fake.ips)
+ 	}
+ }
++
++// TestMagiskPolicyRouterLifecycle drives actual Set/Close methods with the
++// simulated netlink backend, including an IPv6 eligibility transition.
++func TestMagiskPolicyRouterLifecycle(t *testing.T) {
++	r, fake := newTestLinuxRouter(t)
++	vendor := magiskRuleEntry{priority: 16000, table: 1003, tagSupported: true}
++	fake.policy.entries[unix.AF_INET] = append([]magiskRuleEntry{vendor}, fake.policy.entries[unix.AF_INET]...)
++	fake.policy.entries[unix.AF_INET6] = append([]magiskRuleEntry{vendor}, fake.policy.entries[unix.AF_INET6]...)
++	cfg := &Config{NetfilterMode: netfilterOff}
++	fake.nfr.(*fakeIPTablesRunner).noV6 = true
++	if err := r.Set(cfg); err != nil {
++		t.Fatal(err)
++	}
++	if !slices.Equal(fake.policy.entries[unix.AF_INET6], []magiskRuleEntry{vendor, fakeKernelRule}) {
++		t.Fatal("disabled IPv6 rule was not removed")
++	}
++	fake.nfr.(*fakeIPTablesRunner).noV6 = false
++	if err := r.Set(cfg); err != nil {
++		t.Fatal(err)
++	}
++	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
++		if !slices.Equal(fake.policy.entries[family], []magiskRuleEntry{vendor, fakeKernelRule, fake.policy.owned}) {
++			t.Fatalf("family %d was not reconciled", family)
++		}
++	}
++	before := fake.policy.changes
++	if err := r.Set(cfg); err != nil || fake.policy.changes != before {
++		t.Fatalf("duplicate Set rewrote rules or failed: %v", err)
++	}
++	// Queue a restoration while the router is live; shutdown must prevent
++	// the delayed callback from reinstalling a rule after Close.
++	r.onIPRuleDeleted(52, magiskRulePriority)
++	if !r.ruleRestorePending.Load() {
++		t.Fatal("expected pending restoration")
++	}
++	if err := r.Close(); err != nil {
++		t.Fatal(err)
++	}
++	deadline := time.Now().Add(5 * time.Second)
++	for r.ruleRestorePending.Load() {
++		if time.Now().After(deadline) {
++			t.Fatal("pending restoration did not settle after Close")
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
++		if !slices.Equal(fake.policy.entries[family], []magiskRuleEntry{vendor, fakeKernelRule}) {
++			t.Fatalf("Close did not preserve foreign rule in family %d", family)
++		}
++	}
++}
++
++func TestMagiskPolicyRejectCommandBackend(t *testing.T) {
++	fake := NewFakeOS(t)
++	if _, err := newUserspaceRouterAdvanced(t.Logf, "tailscale0", nil, fake, nil, nil); err == nil {
++		t.Fatal("production constructor accepted command-only backend")
++	}
++}

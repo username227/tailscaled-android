@@ -17,6 +17,7 @@
           ./patches/0004-osuser-hardcode-root-user.patch
           ./patches/0005-tailssh-default-path-from-init-environ.patch
           ./patches/0006-dns-noop-os-configurator-on-android.patch
+          ./patches/0007-router-lifecycle-regression.patch
         ];
         patchFlags = [ "-p1" "--fuzz=0" ];
         # Nixpkgs disables the full upstream suite; make our targeted
@@ -36,6 +37,9 @@
           go test -count=1 -run '^(TestMatchRule|TestEvalSSHPolicy|TestAcceptEnvPair|TestPathFromPAMEnvLine|TestExpandDefaultPathTmpl|TestIsRootUser|TestMergeForwardedEnv|TestForwardedEnvSecretNotOnArgv|TestIncubatorEnvServerOnly|TestForwardedEnvFileRoundTrip|TestParseIncubatorArgsEnvFD|TestLoadForwardedEnvLegacyEncodedEnv|TestLoadForwardedEnvSanitizesPairs|TestRootExecEnvExcludesClientEnv|TestDirectExecRootFallbackRefused)$' ./ssh/tailssh
           go test -count=1 -run '^(TestAddAndDeleteChains|TestAddAndDeleteHooks|TestAddAndDeleteBase|TestAddAndDelLoopbackRule|TestAddAndDelSNATRule|TestEnsureSNATForDst_ipt|TestAddAndDelCGNATRules|TestDelLoopbackRuleMissing)$' ./util/linuxfw
           go test -count=1 -run '^(TestBusyboxParseVersion|TestCIDRDiff|TestUpdateMagicsockPortChange|TestGetV6AvailableNilNFR|TestOrphanedAddrs)$' ./wgengine/router/osrouter
+          go test -count=1 -run '^(TestRouterStates|TestRuleDeletedEvent|TestAddRemoveRules|TestSetSkipsNetfilterAddonsWhenSetupFails|TestSetRemovesOrphanedTailscaleAddrs|TestSetRemovesOrphanWithNetfilter|TestSetInstallsLoopbackRuleForExistingAddr|TestSetOrphanScanGatedByAddrChange|TestSetOrphanScanNotRetriedOnDuplicateLocalAddrs|TestSetKeepsNonTailscaleAddrs|TestSetSkipsV6OrphansWhenV6Unavailable|TestSetSkipsV6WhenInterfaceV6Unusable|TestSetSnapshotsV6Usable|TestCleanUpRemovesAllTailscaleAddrs|TestCleanUpRemovesV6OrphanWithoutNetfilter|TestCleanUpKeepsNearRangeAddrs|TestCleanUpOnlyTouchesTunInterface)$' ./wgengine/router/osrouter
+          go test -count=1 -run '^TestMagiskStorageFlags$' ./cmd/tailscaled
+          go test -count=1 -run '^TestMagiskSocketOverride$' ./cmd/tailscale/cli
           # Linux integration sessions otherwise use FHS paths absent in Nix.
           # Supply a usable shell only for the current sandbox account.
           # Preserve real getent behavior for every other account/database.
