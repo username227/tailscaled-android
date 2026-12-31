@@ -1,7 +1,7 @@
 name: SSH patch validation
 on:
   push:
-    branches: [fix/ssh-root-lookup]
+    branches: [fix/ssh-root-lookup, fix/android-firewall-marks]
   workflow_dispatch:
 permissions:
   contents: read
