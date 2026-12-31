@@ -154,3 +154,41 @@ new file mode 100644
 +package linuxfw
 +
 +const magiskIPTablesOnly = true
+diff --git a/util/linuxfw/magisk_firewall_test.go b/util/linuxfw/magisk_firewall_test.go
+new file mode 100644
+--- /dev/null
++++ b/util/linuxfw/magisk_firewall_test.go
+@@ -0,0 +1,33 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build linux && (arm64 || amd64)
++
++package linuxfw
++
++import (
++	"encoding/binary"
++	"testing"
++
++	"tailscale.com/types/logger"
++)
++
++func TestMagiskFirewallMarks(t *testing.T) {
++	const androidDefined uint32 = 0xe01fffff
++	const mask uint32 = fwmarkMaskNum
++	if mask != 0x1e000000 || mask & androidDefined != 0 {
++		t.Fatalf("unexpected or overlapping mask %#x", mask)
++	}
++	if subnetRouteMarkNum != 0x08000000 || bypassMarkNum != 0x10000000 {
++		t.Fatal("unexpected mark allocation")
++	}
++	if got := binary.NativeEndian.Uint32(getTailscaleFwmarkMaskNeg()); got != ^mask {
++		t.Fatalf("inverse mask %#x", got)
++	}
++}
++
++func TestMagiskRejectNFTables(t *testing.T) {
++	if runner, err := newNfTablesRunner(logger.Discard); runner != nil || err == nil {
++		t.Fatalf("unsafe nftables runner accepted: %v, %v", runner, err)
++	}
++}
