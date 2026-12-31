@@ -11,6 +11,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      - name: Verify Android certificate-store selection
+        run: sh tests/ca-store.sh module/prepare-ca.sh
       - uses: cachix/install-nix-action@v31
       - name: Build patched daemon and execute regression tests
         run: nix build --no-update-lock-file --print-build-logs .#packages.aarch64-linux.tailscaled

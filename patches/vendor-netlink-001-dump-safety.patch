@@ -1,0 +1,371 @@
+diff -urN old/nl/magisk_netlink_test.go new/nl/magisk_netlink_test.go
+--- old/nl/magisk_netlink_test.go	1969-12-31 19:00:00.000000000 -0500
++++ new/nl/magisk_netlink_test.go	2026-12-31 17:01:48.947796234 -0500
+@@ -0,0 +1,163 @@
++package nl
++
++import (
++	"errors"
++	"syscall"
++	"testing"
++
++	"golang.org/x/sys/unix"
++)
++
++func TestMagiskNetlinkResponses(t *testing.T) {
++	const pid = 123
++	req := NewNetlinkRequest(unix.RTM_GETRULE, unix.NLM_F_DUMP)
++	msg := func(typ, flags uint16, data []byte) syscall.NetlinkMessage {
++		return syscall.NetlinkMessage{
++			Header: syscall.NlMsghdr{Type: typ, Flags: flags, Seq: req.Seq, Pid: pid},
++			Data: data,
++		}
++	}
++	data := msg(unix.RTM_NEWRULE, unix.NLM_F_MULTI, []byte{1})
++	done := msg(unix.NLMSG_DONE, unix.NLM_F_MULTI, nil)
++	ack := msg(unix.NLMSG_ERROR, 0, make([]byte, 4))
++	intrData := data
++	intrData.Header.Flags |= unix.NLM_F_DUMP_INTR
++	intrDone := done
++	intrDone.Header.Flags |= unix.NLM_F_DUMP_INTR
++	single := data
++	single.Header.Flags = 0
++	failed := make([]byte, 4)
++	status := int32(-int(unix.EPERM))
++	NativeEndian().PutUint32(failed, uint32(status))
++	wrongSeq := data
++	wrongSeq.Header.Seq++
++	overrun := msg(unix.NLMSG_OVERRUN, 0, nil)
++	overrun.Header.Seq = 0
++	for _, tc := range []struct {
++		name string
++		msgs []syscall.NetlinkMessage
++		want int
++		err  error
++	}{
++		{"complete", []syscall.NetlinkMessage{data, done}, 1, nil},
++		{"empty", []syscall.NetlinkMessage{done}, 0, nil},
++		{"ack is not completion", []syscall.NetlinkMessage{ack, data, done}, 1, nil},
++		{"no multi flag still needs done", []syscall.NetlinkMessage{single, done}, 1, nil},
++		{"interrupted data", []syscall.NetlinkMessage{intrData, done}, 0, unix.EINTR},
++		{"interrupted terminal", []syscall.NetlinkMessage{data, intrDone}, 0, unix.EINTR},
++		{"short error", []syscall.NetlinkMessage{data, msg(unix.NLMSG_ERROR, 0, nil)}, 0, unix.EINVAL},
++		{"short done", []syscall.NetlinkMessage{data, msg(unix.NLMSG_DONE, 0, []byte{1})}, 0, unix.EINVAL},
++		{"kernel failure", []syscall.NetlinkMessage{data, msg(unix.NLMSG_DONE, 0, failed)}, 0, unix.EPERM},
++		{"overrun", []syscall.NetlinkMessage{data, overrun}, 0, unix.ENOBUFS},
++		{"missing terminal", []syscall.NetlinkMessage{single}, 0, unix.ETIMEDOUT},
++		{"wrong response", []syscall.NetlinkMessage{msg(unix.RTM_NEWADDR, unix.NLM_F_MULTI, nil), done}, 0, unix.EINVAL},
++		{"wrong sequence", []syscall.NetlinkMessage{wrongSeq, done}, 0, nil},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			n := 0
++			shared := tc.name == "wrong sequence"
++			receive := func() ([]syscall.NetlinkMessage, *unix.SockaddrNetlink, error) {
++				if n == len(tc.msgs) {
++					return nil, nil, unix.ETIMEDOUT
++				}
++				m := tc.msgs[n]
++				n++
++				return []syscall.NetlinkMessage{m}, &unix.SockaddrNetlink{}, nil
++			}
++			got, err := req.receiveResponses(receive, pid, shared, unix.RTM_NEWRULE, true)
++			if !errors.Is(err, tc.err) || len(got) != tc.want || (err != nil && got != nil) {
++				t.Fatalf("got %v, %v; want %d responses, %v", got, err, tc.want, tc.err)
++			}
++			if errors.Is(err, unix.EINTR) && n != len(tc.msgs) {
++				t.Fatal("interrupted multipart dump was not drained")
++			}
++		})
++	}
++
++	write := NewNetlinkRequest(unix.RTM_NEWRULE, unix.NLM_F_ACK|unix.NLM_F_CREATE|unix.NLM_F_EXCL)
++	ack.Header.Seq = write.Seq
++	got, err := write.receiveResponses(func() ([]syscall.NetlinkMessage, *unix.SockaddrNetlink, error) {
++		return []syscall.NetlinkMessage{ack}, &unix.SockaddrNetlink{}, nil
++	}, pid, false, 0, false)
++	if err != nil || len(got) != 0 {
++		t.Fatalf("write ACK: %v, %v", got, err)
++	}
++}
++
++func TestMagiskNetlinkRetry(t *testing.T) {
++	for _, tc := range []struct {
++		name string
++		typ  int
++		flags int
++		shared bool
++		failures int
++		err error
++		want int
++	}{
++		{"read recovery", unix.RTM_GETRULE, unix.NLM_F_DUMP, false, 2, unix.EINTR, 3},
++		{"read bounded", unix.RTM_GETADDR, unix.NLM_F_DUMP, false, 9, unix.EINTR, 3},
++		{"write not repeated", unix.RTM_NEWRULE, unix.NLM_F_CREATE|unix.NLM_F_EXCL, false, 9, unix.EINTR, 1},
++		{"shared not repeated", unix.RTM_GETLINK, unix.NLM_F_DUMP, true, 9, unix.EINTR, 1},
++		{"other error not repeated", unix.RTM_GETROUTE, unix.NLM_F_DUMP, false, 9, unix.EPERM, 1},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			req := NewNetlinkRequest(tc.typ, tc.flags)
++			if tc.shared {
++				req.Sockets = map[int]*SocketHandle{}
++			}
++			calls := 0
++			seq := map[uint32]bool{}
++			_, err := req.retryDump(unix.NETLINK_ROUTE, func() ([][]byte, error) {
++				if seq[req.Seq] {
++					t.Fatal("reused request sequence")
++				}
++				seq[req.Seq] = true
++				calls++
++				if calls <= tc.failures {
++					return nil, tc.err
++				}
++				return [][]byte{{1}}, nil
++			})
++			wantErr := tc.err
++			if tc.failures < tc.want {
++				wantErr = nil
++			}
++			if calls != tc.want || !errors.Is(err, wantErr) {
++				t.Fatalf("calls=%d err=%v; want %d, %v", calls, err, tc.want, wantErr)
++			}
++		})
++	}
++}
++
++func TestMagiskNetlinkRouteAttributes(t *testing.T) {
++	attr := make([]byte, 8)
++	NativeEndian().PutUint16(attr[:2], 5)
++	NativeEndian().PutUint16(attr[2:4], 1)
++	attr[4] = 42
++	for _, tc := range []struct {
++		name string
++		data []byte
++		valid bool
++	}{
++		{"aligned", attr, true},
++		{"unpadded final", attr[:5], true},
++		{"short header", attr[:3], false},
++		{"short value", attr[:4], false},
++		{"truncated padding", attr[:6], false},
++		{"trailing partial header", append(append([]byte{}, attr...), 1), false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			got, err := ParseRouteAttr(tc.data)
++			if tc.valid {
++				if err != nil || len(got) != 1 || len(got[0].Value) != 1 || got[0].Value[0] != 42 {
++					t.Fatalf("valid attribute rejected: %v %v", got, err)
++				}
++			} else if err == nil || got != nil {
++				t.Fatalf("malformed attribute accepted: %v %v", got, err)
++			}
++		})
++	}
++	if got := BytesToString([]byte("tun")); got != "tun" {
++		t.Fatalf("unterminated string: %q", got)
++	}
++}
+diff -urN old/nl/nl_linux.go new/nl/nl_linux.go
+--- old/nl/nl_linux.go	2026-12-31 16:59:32.263595552 -0500
++++ new/nl/nl_linux.go	2026-12-31 17:01:48.943796218 -0500
+@@ -411,6 +411,39 @@
+ // Returns a list of netlink messages in serialized format, optionally filtered
+ // by resType.
+ func (req *NetlinkRequest) Execute(sockType int, resType uint16) ([][]byte, error) {
++	// A dump is a snapshot, not a mutation. Retry an interrupted snapshot
++	// on a fresh socket; never replay writes or requests on shared sockets.
++	return req.retryDump(sockType, func() ([][]byte, error) {
++		return req.execute(sockType, resType)
++	})
++}
++
++func (req *NetlinkRequest) retryDump(sockType int, execute func() ([][]byte, error)) ([][]byte, error) {
++	attempts := 1
++	if req.Sockets == nil && req.isRouteDump(sockType) {
++		attempts = 3
++	}
++	for i := 0; ; i++ {
++		res, err := execute()
++		if err != unix.EINTR || i+1 == attempts {
++			return res, err
++		}
++		req.Seq = atomic.AddUint32(&nextSeqNr, 1)
++	}
++}
++
++func (req *NetlinkRequest) isRouteDump(sockType int) bool {
++	if sockType != unix.NETLINK_ROUTE || req.Flags&unix.NLM_F_DUMP != unix.NLM_F_DUMP {
++		return false
++	}
++	switch req.Type {
++	case unix.RTM_GETRULE, unix.RTM_GETROUTE, unix.RTM_GETADDR, unix.RTM_GETLINK:
++		return true
++	}
++	return false
++}
++
++func (req *NetlinkRequest) execute(sockType int, resType uint16) ([][]byte, error) {
+ 	var (
+ 		s   *NetlinkSocket
+ 		err error
+@@ -430,6 +463,7 @@
+ 			return nil, err
+ 		}
+ 
++		defer s.Close()
+ 		if err := s.SetSendTimeout(&SocketTimeoutTv); err != nil {
+ 			return nil, err
+ 		}
+@@ -437,7 +471,6 @@
+ 			return nil, err
+ 		}
+ 
+-		defer s.Close()
+ 	} else {
+ 		s.Lock()
+ 		defer s.Unlock()
+@@ -452,18 +485,25 @@
+ 		return nil, err
+ 	}
+ 
+-	var res [][]byte
++	return req.receiveResponses(s.Receive, pid, sharedSocket, resType, req.isRouteDump(sockType))
++}
+ 
+-done:
++func (req *NetlinkRequest) receiveResponses(receive func() ([]syscall.NetlinkMessage, *unix.SockaddrNetlink, error), pid uint32, sharedSocket bool, resType uint16, dump bool) ([][]byte, error) {
++	var res [][]byte
++	interrupted := false
+ 	for {
+-		msgs, from, err := s.Receive()
++		msgs, from, err := receive()
+ 		if err != nil {
+ 			return nil, err
+ 		}
+-		if from.Pid != PidKernel {
+-			return nil, fmt.Errorf("Wrong sender portid %d, expected %d", from.Pid, PidKernel)
++		if from == nil || from.Pid != PidKernel {
++			return nil, fmt.Errorf("netlink response not from kernel")
+ 		}
+ 		for _, m := range msgs {
++			// An overrun is socket-wide loss, even with no matching sequence.
++			if m.Header.Type == unix.NLMSG_OVERRUN {
++				return nil, unix.ENOBUFS
++			}
+ 			if m.Header.Seq != req.Seq {
+ 				if sharedSocket {
+ 					continue
+@@ -473,24 +513,50 @@
+ 			if m.Header.Pid != pid {
+ 				continue
+ 			}
+-			if m.Header.Type == unix.NLMSG_DONE || m.Header.Type == unix.NLMSG_ERROR {
+-				native := NativeEndian()
+-				error := int32(native.Uint32(m.Data[0:4]))
+-				if error == 0 {
+-					break done
++			if m.Header.Flags&unix.NLM_F_DUMP_INTR != 0 {
++				interrupted = true
++			}
++			switch m.Header.Type {
++			case unix.NLMSG_NOOP:
++				continue
++			case unix.NLMSG_DONE, unix.NLMSG_ERROR:
++				// Older kernels can send a DONE without a status word.
++				if len(m.Data) != 0 || m.Header.Type == unix.NLMSG_ERROR {
++					if len(m.Data) < 4 {
++						return nil, unix.EINVAL
++					}
++					status := int32(NativeEndian().Uint32(m.Data[:4]))
++					if status < 0 {
++						return nil, syscall.Errno(-int64(status))
++					}
++					if status > 0 {
++						return nil, unix.EINVAL
++					}
++				}
++				// A successful ACK is not the end of a dump.
++				if dump && m.Header.Type == unix.NLMSG_ERROR {
++					continue
++				}
++				if interrupted {
++					return nil, unix.EINTR
+ 				}
+-				return nil, syscall.Errno(-error)
++				return res, nil
+ 			}
+ 			if resType != 0 && m.Header.Type != resType {
++				if dump {
++					return nil, unix.EINVAL
++				}
+ 				continue
+ 			}
+ 			res = append(res, m.Data)
+-			if m.Header.Flags&unix.NLM_F_MULTI == 0 {
+-				break done
++			if !dump && m.Header.Flags&unix.NLM_F_MULTI == 0 {
++				if interrupted {
++					return nil, unix.EINTR
++				}
++				return res, nil
+ 			}
+ 		}
+ 	}
+-	return res, nil
+ }
+ 
+ // Create a new netlink request from proto and flags
+@@ -660,10 +726,13 @@
+ 	}
+ 	var fromAddr *unix.SockaddrNetlink
+ 	var rb [RECEIVE_BUFFER_SIZE]byte
+-	nr, from, err := unix.Recvfrom(fd, rb[:], 0)
++	nr, _, flags, from, err := unix.Recvmsg(fd, rb[:], nil, 0)
+ 	if err != nil {
+ 		return nil, nil, err
+ 	}
++	if flags&unix.MSG_TRUNC != 0 || nr > len(rb) {
++		return nil, nil, unix.ENOBUFS
++	}
+ 	fromAddr, ok := from.(*unix.SockaddrNetlink)
+ 	if !ok {
+ 		return nil, nil, fmt.Errorf("Error converting to netlink sockaddr")
+@@ -726,6 +795,9 @@
+ 
+ func BytesToString(b []byte) string {
+ 	n := bytes.Index(b, []byte{0})
++	if n < 0 {
++		return string(b)
++	}
+ 	return string(b[:n])
+ }
+ 
+@@ -756,7 +828,10 @@
+ 
+ func ParseRouteAttr(b []byte) ([]syscall.NetlinkRouteAttr, error) {
+ 	var attrs []syscall.NetlinkRouteAttr
+-	for len(b) >= unix.SizeofRtAttr {
++	for len(b) > 0 {
++		if len(b) < unix.SizeofRtAttr {
++			return nil, unix.EINVAL
++		}
+ 		a, vbuf, alen, err := netlinkRouteAttrAndValue(b)
+ 		if err != nil {
+ 			return nil, err
+@@ -773,7 +848,15 @@
+ 	if int(a.Len) < unix.SizeofRtAttr || int(a.Len) > len(b) {
+ 		return nil, nil, 0, unix.EINVAL
+ 	}
+-	return a, b[unix.SizeofRtAttr:], rtaAlignOf(int(a.Len)), nil
++	aligned := rtaAlignOf(int(a.Len))
++	if aligned > len(b) {
++		if int(a.Len) != len(b) {
++			return nil, nil, 0, unix.EINVAL
++		}
++		// A final attribute can omit its trailing alignment padding.
++		aligned = len(b)
++	}
++	return a, b[unix.SizeofRtAttr:], aligned, nil
+ }
+ 
+ // SocketHandle contains the netlink socket and the associated

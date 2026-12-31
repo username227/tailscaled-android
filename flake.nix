@@ -23,6 +23,12 @@
           ./patches/0010-magisk-android-dns-proxy.patch
         ];
         patchFlags = [ "-p1" "--fuzz=0" ];
+        # Apply only to the main build's copied vendor tree, preserving vendorHash.
+        postConfigure = (prev.postConfigure or "") + ''
+          chmod u+w vendor/github.com/tailscale/netlink/nl
+          chmod u+w vendor/github.com/tailscale/netlink/nl/nl_linux.go
+          patch -d vendor/github.com/tailscale/netlink -p1 --fuzz=0 < ${./patches/vendor-netlink-001-dump-safety.patch}
+        '';
         # Nixpkgs disables the full upstream suite; make our targeted
         # security regression tests mandatory for this module build.
         doCheck = true;
@@ -32,6 +38,7 @@
         ];
         checkPhase = ''
           runHook preCheck
+          go test -count=1 -run '^TestMagiskNetlink' github.com/tailscale/netlink/nl
           go test -count=1 -run '^TestMagiskAndroid' ./util/osuser ./ssh/tailssh
           go test -count=1 -run '^(TestAddAndDelConnmarkSaveRule|TestMagiskFirewallMarks|TestMagiskRejectNFTables)$' ./util/linuxfw
           go test -count=1 -run '^TestMagiskPolicy' ./wgengine/router/osrouter
