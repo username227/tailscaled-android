@@ -9,5 +9,5 @@ ln -sf xtables-legacy-multi $MODPATH/system/product/bin/ip6tables
 
 set_perm $MODPATH/system/product/bin/rsync 0 0 0755
 
-mkdir -p /data/adb/tailscale
-set_perm /data/adb/tailscale 0 0 0700
+. "$MODPATH/prepare-state.sh" || abort "Cannot load state preparation"
+prepare_state || abort "Cannot secure Tailscale state and SSH home"
