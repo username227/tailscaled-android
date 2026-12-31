@@ -6,7 +6,7 @@
 #
 # One nat OUTPUT rule: UDP/53 queries whose question is a single label
 # are DNATed to 100.100.100.100, the policy route for quad-100 (table
-# 52, behind tailscaled's pref 70 rule) carries them into the tun, and
+# 52, behind tailscaled's priority 17500 rule) carries them into the tun, and
 # conntrack restores the reply's source, so a client whose socket is
 # connect()ed to its resolver still gets an answer from that resolver.
 # Nothing is per-device: uplinks that appear after attach are covered
@@ -22,7 +22,7 @@ set -eu
 MODDIR=${0%/*}
 PATH=$PATH:$MODDIR/system/product/bin
 Q=100.100.100.100
-BYPASS=0x10000000/0x1e000000	# tsconst.LinuxBypassMark, patch 0001
+BYPASS=0x10000000/0x10000000	# match the bypass bit independently
 
 # The single-label test, as classic BPF for xt_bpf, which Android's
 # netd already requires. It travels inside the rule, so there is no

@@ -1,18 +1,186 @@
-router: replace the bypass-mark rule trio with one inverted rule
+router: reconcile tagged Android policy rules with netlink
 
-In Android, the pref 10/30/50 bypass-mark rules fire before netd's
-per-network/per-uid policy rules at pref >=10000 and short-circuit
-them. Install a single inverted-fwmark rule at pref 70 instead, so
-bypass-marked packets fall through to whatever sits below us.
+Preserve Android VPN lockdown and explicit network priorities; use only the bypass bit.
+Do not adopt untagged older rules or fall back to unmasked ip commands.
 
 diff --git a/wgengine/router/osrouter/router_linux.go b/wgengine/router/osrouter/router_linux.go
-index c8b31d0..2332805 100644
 --- a/wgengine/router/osrouter/router_linux.go
 +++ b/wgengine/router/osrouter/router_linux.go
-@@ -1580,51 +1580,20 @@ func mustRouteTable(num int) RouteTable {
- // The priority is the value represented here added to r.ipPolicyPrefBase,
- // which is usually 5200.
+@@ -93,7 +93,7 @@
+ 	// justAddIPRules; the unset value there means "read live". See #20447.
+ 	interfaceV6UsableMemo atomic.Int32
+ 
+-	// ipPolicyPrefBase is the base priority at which ip rules are installed.
++	// ipPolicyPrefBase describes the base of the Magisk policy priority.
+ 	ipPolicyPrefBase int
+ 
+ 	cmd commandRunner
+@@ -139,9 +139,17 @@
+ 		cmd: cmd,
+ 
+ 		ipRuleFixLimiter: rate.NewLimiter(rate.Every(5*time.Second), 10),
+-		ipPolicyPrefBase: 5200,
++		ipPolicyPrefBase: magiskRulePriority - 70,
+ 	}
+ 	r.interfaceV6Usable = func() bool { return interfaceV6UsableForTun(r.tunname) }
++	if r.useIPCommand() {
++		return nil, errors.New("Android Magisk policy routing requires netlink; ip command fallback is disabled")
++	}
++	if _, err := (magiskNetlinkRules{}).list(unix.AF_INET); err != nil {
++		return nil, fmt.Errorf("Android Magisk policy routing unavailable: %w", err)
++	}
++	r.ipRuleAvailable = true
++
+ 	ec := bus.Client("router-linux")
+ 	r.rulesAddedPub = eventbus.Publish[AddIPRules](ec)
+ 	eventbus.SubscribeFunc(ec, func(rs netmon.RuleDeleted) {
+@@ -155,41 +163,6 @@
+ 	})
+ 	r.eventClient = ec
+ 
+-	if r.useIPCommand() {
+-		r.ipRuleAvailable = (cmd.run("ip", "rule") == nil)
+-	} else {
+-		if rules, err := netlink.RuleList(netlink.FAMILY_V4); err != nil {
+-			r.logf("error querying IP rules (does kernel have IP_MULTIPLE_TABLES?): %v", err)
+-			r.logf("warning: running without policy routing")
+-		} else {
+-			r.logf("[v1] policy routing available; found %d rules", len(rules))
+-			r.ipRuleAvailable = true
+-		}
+-	}
+-
+-	// A common installation of OpenWRT involves use of the 'mwan3' package.
+-	// This package installs ip-tables rules like:
+-	//  -A mwan3_fallback_policy -m mark --mark 0x0/0x3f00 -j MARK --set-xmark 0x100/0x3f00
+-	//
+-	// which coupled with an ip rule:
+-	//  2001: from all fwmark 0x100/0x3f00 lookup 1
+-	//
+-	// has the effect of gobbling tailscale packets, because tailscale by default installs
+-	// its policy routing rules at priority 52xx.
+-	//
+-	// As such, if we are running on openWRT, detect a mwan3 config, AND detect a rule
+-	// with a preference 2001 (corresponding to the first interface wman3 manages), we
+-	// shift the priority of our policies to 13xx. This effectively puts us between mwan3's
+-	// permit-by-src-ip rules and mwan3 lookup of its own routing table which would drop
+-	// the packet.
+-	isMWAN3, err := checkOpenWRTUsingMWAN3()
+-	if err != nil {
+-		r.logf("error checking mwan3 installation: %v", err)
+-	} else if isMWAN3 {
+-		r.ipPolicyPrefBase = 1300
+-		r.logf("mwan3 on openWRT detected, switching policy base priority to 1300")
+-	}
+-
+ 	r.fixupWSLMTU()
+ 
+ 	return r, nil
+@@ -333,18 +306,16 @@
+ // onIPRuleDeleted is the callback from the network monitor for when an IP
+ // policy rule is deleted. See Issue 1591.
  //
+-// If an ip rule is deleted (with pref number 52xx, as Tailscale sets), then
++// If a rule is deleted at the Magisk priority, then
+ // set a timer to restore our rules, in case they were deleted. The timer lets
+ // us do one fixup in response to a batch of rule deletes. It also lets us
+ // delay arbitrarily to prevent a high-speed fight over the rule between
+ // competing processes. (Although empirically, systemd doesn't fight us
+ // like that... yet.)
+ //
+-// Note that we don't care about the table number. We don't strictly even care
+-// about the priority number. We could just do this in response to any netlink
+-// change. Filtering by known priority ranges cuts back on some logspam.
++// Only react to changes at the Magisk priority and table.
+ func (r *linuxRouter) onIPRuleDeleted(table uint8, priority uint32) {
+-	if int(priority) < r.ipPolicyPrefBase || int(priority) >= (r.ipPolicyPrefBase+100) {
++	if int(priority) != magiskRulePriority || int(table) != tailscaleRouteTable.Num {
+ 		// Not our rule.
+ 		return
+ 	}
+@@ -361,9 +332,12 @@
+ 	r.rulesAddedPub.Publish(AddIPRules{})
+ 
+ 	time.AfterFunc(rr.Delay()+250*time.Millisecond, func() {
++		r.mu.Lock()
++		defer r.mu.Unlock()
+ 		if r.ruleRestorePending.Swap(false) && !r.closed.Load() {
+-			r.logf("somebody (likely systemd-networkd) deleted ip rules; restoring Tailscale's")
+-			r.justAddIPRules()
++			if err := r.justAddIPRules(); err != nil {
++				r.logf("restoring Tailscale policy rules: %v", err)
++			}
+ 		}
+ 	})
+ }
+@@ -398,10 +372,8 @@
+ 		r.logf("warning: failed to delete connmark rules: %v", err)
+ 	}
+ 
+-	if err := r.downInterface(); err != nil {
+-		return err
+-	}
+-	if err := r.delIPRules(); err != nil {
++	// Even if bringing the interface down fails, try to remove policy rules.
++	if err := errors.Join(r.downInterface(), r.delIPRules()); err != nil {
+ 		return err
+ 	}
+ 	if err := r.setNetfilterModeLocked(netfilterOff); err != nil {
+@@ -443,7 +415,8 @@
+ 	// deferred to clear the memo on return.
+ 	defer r.snapshotV6Usable()()
+ 	var errs []error
+-	if cfg == nil {
++	shuttingDown := cfg == nil
++	if shuttingDown {
+ 		cfg = &shutdownConfig
+ 	}
+ 
+@@ -461,6 +434,12 @@
+ 
+ 	if err := r.setNetfilterModeLocked(cfg.NetfilterMode); err != nil {
+ 		errs = append(errs, err)
++	}
++
++	if !shuttingDown {
++		if err := r.justAddIPRules(); err != nil {
++			return errors.Join(append(errs, fmt.Errorf("reconciling policy rules: %w", err))...)
++		}
+ 	}
+ 
+ 	newLocalRoutes, err := cidrDiff("localRoute", r.localRoutes, cfg.LocalRoutes, r.addThrowRoute, r.delThrowRoute, r.logf)
+@@ -1501,20 +1480,8 @@
+ 	return []addrFamily{v4}
+ }
+ 
+-// addIPRules adds the policy routing rule that avoids tailscaled
+-// routing loops. If the rule exists and appears to be a
+-// tailscale-managed rule, it is gracefully replaced.
++// addIPRules reconciles the Magisk-owned policy rules.
+ func (r *linuxRouter) addIPRules() error {
+-	if !r.ipRuleAvailable {
+-		return nil
+-	}
+-
+-	// Clear out old rules. After that, any error adding a rule is fatal,
+-	// because there should be no reason we add a duplicate.
+-	if err := r.delIPRules(); err != nil {
+-		return err
+-	}
+-
+ 	return r.justAddIPRules()
+ }
+ 
+@@ -1576,151 +1543,27 @@
+ 	tailscaleRouteTable = newRouteTable("tailscale", 52)
+ )
+ 
+-// baseIPRules are the policy routing rules that Tailscale uses, when not
+-// running on a UBNT device.
+-//
+-// The priority is the value represented here added to r.ipPolicyPrefBase,
+-// which is usually 5200.
+-//
 -// NOTE(apenwarr): We leave spaces between each pref number.
 -// This is so the sysadmin can override by inserting rules in
 -// between if they want.
@@ -24,14 +192,7 @@ index c8b31d0..2332805 100644
 -// and 'ip rule' implementations (including busybox), don't support
 -// checking for the lack of a fwmark, only the presence. The technique
 -// below works even on very old kernels.
-+// A single inverted-fwmark rule sends every packet NOT carrying the
-+// bypass mark to the tailscale route table. Bypass-marked packets
-+// (originated by tailscaled itself) fall through to the rules below
-+// us — the kernel's pref 32766/32767 main+default rules, and in
-+// Android netd's per-network/per-uid policy rules at pref >=10000,
-+// which upstream's pref 10/30/50 bypass-mark trio would fire before
-+// and short-circuit.
- var baseIPRules = []netlink.Rule{
+-var baseIPRules = []netlink.Rule{
 -	// Packets from us, tagged with our fwmark, first try the kernel's
 -	// main routing table.
 -	{
@@ -59,24 +220,682 @@ index c8b31d0..2332805 100644
 -	// (ie. with no fwmark set), this is the first routing table, so
 -	// it takes precedence over all the others, ie. VPN routes always
 -	// beat non-VPN routes.
- 	{
- 		Priority: 70,
-+		Invert:   true,
-+		Mark:     tsconst.LinuxBypassMarkNum,
- 		Table:    tailscaleRouteTable.Num,
- 	},
+-	{
+-		Priority: 70,
+-		Table:    tailscaleRouteTable.Num,
+-	},
 -	// If that didn't match, then non-fwmark packets fall through to the
 -	// usual rules (pref 32766 and 32767, ie. main and default).
- }
+-}
+-
+-// ubntIPRules are the policy routing rules that Tailscale uses, when running
+-// on a UBNT device.
+-//
+-// The priority is the value represented here added to
+-// r.ipPolicyPrefBase, which is usually 5200.
+-//
+-// This represents an experiment that will be used to gather more information.
+-// If this goes well, Tailscale may opt to use this for all of Linux.
+-var ubntIPRules = []netlink.Rule{
+-	// non-fwmark packets fall through to the usual rules (pref 32766 and 32767,
+-	// ie. main and default).
+-	{
+-		Priority: 70,
+-		Invert:   true,
+-		Mark:     tsconst.LinuxBypassMarkNum,
+-		Table:    tailscaleRouteTable.Num,
+-	},
+-}
+-
+-// ipRules returns the appropriate list of ip rules to be used by Tailscale. See
+-// comments on baseIPRules and ubntIPRules for more details.
+-func ipRules() []netlink.Rule {
+-	if getDistroFunc() == distro.UBNT {
+-		return ubntIPRules
+-	}
+-	return baseIPRules
+-}
+-
+-// justAddIPRules adds policy routing rule without deleting any first.
++// Describe the single Magisk rule for upstream diagnostics/tests.
++// Actual installation uses the ownership-tagged netlink implementation.
++var baseIPRules = []netlink.Rule{{
++	Priority: 70,
++	Invert: true,
++	Mark: tsconst.LinuxBypassMarkNum,
++	Mask: magiskRuleMask,
++	Table: tailscaleRouteTable.Num,
++}}
++var ubntIPRules = baseIPRules
++
++func ipRules() []netlink.Rule { return baseIPRules }
++
++// justAddIPRules reconciles the tagged policy rule without deleting a healthy rule.
+ func (r *linuxRouter) justAddIPRules() error {
+-	if !r.ipRuleAvailable {
+-		return nil
+-	}
+-	if r.useIPCommand() {
+-		return r.addIPRulesWithIPCommand()
+-	}
+-	var errAcc error
+-	for _, family := range r.addrFamilies() {
+-		for _, ru := range ipRules() {
+-			// Note: r is a value type here; safe to mutate it.
+-			ru.Family = family.netlinkInt()
+-			if ru.Mark != 0 {
+-				ru.Mask = tsconst.LinuxFwmarkMaskNum
+-			}
+-			ru.Goto = -1
+-			ru.SuppressIfgroup = -1
+-			ru.SuppressPrefixlen = -1
+-			ru.Flow = -1
+-			ru.Priority += r.ipPolicyPrefBase
+-
+-			err := netlink.RuleAdd(&ru)
+-			if errors.Is(err, errEEXIST) {
+-				// Ignore dups.
+-				continue
+-			}
+-			if err != nil && errAcc == nil {
+-				errAcc = err
+-			}
+-		}
+-	}
+-	return errAcc
+-}
+-
+-func (r *linuxRouter) addIPRulesWithIPCommand() error {
+-	rg := newRunGroup(nil, r.cmd)
+-
+-	for _, family := range r.addrFamilies() {
+-		for _, rule := range ipRules() {
+-			args := []string{
+-				"ip", family.dashArg(),
+-				"rule", "add",
+-				"pref", strconv.Itoa(rule.Priority + r.ipPolicyPrefBase),
+-			}
+-			if rule.Mark != 0 {
+-				if r.fwmaskWorks() {
+-					args = append(args, "fwmark", fmt.Sprintf("0x%x/%s", rule.Mark, tsconst.LinuxFwmarkMask))
+-				} else {
+-					args = append(args, "fwmark", fmt.Sprintf("0x%x", rule.Mark))
+-				}
+-			}
+-			if rule.Table != 0 {
+-				args = append(args, "table", mustRouteTable(rule.Table).ipCmdArg())
+-			}
+-			if rule.Type == unix.RTN_UNREACHABLE {
+-				args = append(args, "type", "unreachable")
+-			}
+-			rg.Run(args...)
+-		}
+-	}
+-
+-	return rg.ErrAcc
+-}
++	if !r.ipRuleAvailable || r.useIPCommand() {
++		return errors.New("Android Magisk policy routing requires netlink")
++	}
++	return reconcileMagiskFamilies(magiskNetlinkRules{}, true, r.getV6Available())
++}
++
  
- // ubntIPRules are the policy routing rules that Tailscale uses, when running
-@@ -1700,6 +1669,9 @@ func (r *linuxRouter) addIPRulesWithIPCommand() error {
- 				"rule", "add",
- 				"pref", strconv.Itoa(rule.Priority + r.ipPolicyPrefBase),
- 			}
-+			if rule.Invert {
-+				args = append(args, "not")
+ // delRoutes removes any local routes that we added that would not be
+ // cleaned up on interface down.
+@@ -1736,74 +1579,12 @@
+ // delIPRules removes the policy routing rules that avoid
+ // tailscaled routing loops, if it exists.
+ func (r *linuxRouter) delIPRules() error {
+-	if !r.ipRuleAvailable {
+-		return nil
+-	}
+-	if r.useIPCommand() {
+-		return r.delIPRulesWithIPCommand()
+-	}
+-	var errAcc error
+-	for _, family := range r.addrFamilies() {
+-		for _, ru := range ipRules() {
+-			// Note: r is a value type here; safe to mutate it.
+-			// When deleting rules, we want to be a bit specific (mention which
+-			// table we were routing to) but not *too* specific (fwmarks, etc).
+-			// That leaves us some flexibility to change these values in later
+-			// versions without having ongoing hacks for every possible
+-			// combination.
+-			ru.Family = family.netlinkInt()
+-			ru.Mark = -1
+-			ru.Mask = -1
+-			ru.Goto = -1
+-			ru.SuppressIfgroup = -1
+-			ru.SuppressPrefixlen = -1
+-			ru.Priority += r.ipPolicyPrefBase
+-
+-			err := netlink.RuleDel(&ru)
+-			if errors.Is(err, errENOENT) {
+-				// Didn't exist to begin with.
+-				continue
+-			}
+-			if err != nil && errAcc == nil {
+-				errAcc = err
+-			}
+-		}
+-	}
+-	return errAcc
+-}
+-
+-func (r *linuxRouter) delIPRulesWithIPCommand() error {
+-	// Error codes: 'ip rule' returns error code 2 if the rule is a
+-	// duplicate (add) or not found (del). It returns a different code
+-	// for syntax errors. This is also true of busybox.
+-	//
+-	// Some older versions of iproute2 also return error code 254 for
+-	// unknown rules during deletion.
+-	rg := newRunGroup([]int{2, 254}, r.cmd)
+-
+-	for _, family := range r.addrFamilies() {
+-		// When deleting rules, we want to be a bit specific (mention which
+-		// table we were routing to) but not *too* specific (fwmarks, etc).
+-		// That leaves us some flexibility to change these values in later
+-		// versions without having ongoing hacks for every possible
+-		// combination.
+-		for _, rule := range ipRules() {
+-			args := []string{
+-				"ip", family.dashArg(),
+-				"rule", "del",
+-				"pref", strconv.Itoa(rule.Priority + r.ipPolicyPrefBase),
+-			}
+-			if rule.Table != 0 {
+-				args = append(args, "table", mustRouteTable(rule.Table).ipCmdArg())
+-			} else {
+-				args = append(args, "type", "unreachable")
+-			}
+-			rg.Run(args...)
+-		}
+-	}
+-
+-	return rg.ErrAcc
+-}
++	if !r.ipRuleAvailable || r.useIPCommand() {
++		return errors.New("Android Magisk policy routing requires netlink")
++	}
++	return reconcileMagiskFamilies(magiskNetlinkRules{}, false, false)
++}
++
+ 
+ // addSNATRule adds a netfilter rule to SNAT traffic destined for
+ // local subnets.
+@@ -1946,6 +1727,9 @@
+ 	if platformCanNetfilter() {
+ 		linuxfw.IPTablesCleanUp(logf)
+ 		linuxfw.NfTablesCleanUp(logf)
++	}
++	if err := reconcileMagiskFamilies(magiskNetlinkRules{}, false, false); err != nil {
++		logf("cleaning up Magisk policy rules: %v", err)
+ 	}
+ 	removeOrphanedAddrsForCleanup(logf, osCommandRunner{ambientCapNetAdmin: useAmbientCaps()}, interfaceName)
+ }
+diff --git a/wgengine/router/osrouter/policy_magisk_linux.go b/wgengine/router/osrouter/policy_magisk_linux.go
+new file mode 100644
+--- /dev/null
++++ b/wgengine/router/osrouter/policy_magisk_linux.go
+@@ -0,0 +1,262 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build linux && !android
++
++package osrouter
++
++import (
++	"encoding/binary"
++	"errors"
++	"fmt"
++
++	"github.com/tailscale/netlink/nl"
++	"golang.org/x/sys/unix"
++	"tailscale.com/tsconst"
++)
++
++// Keep Android's secure VPN, lockdown, explicitly selected network and
++// output-interface rules ahead of us. Ordinary implicit network rules
++// follow. Vendor priority layouts still require device qualification.
++const (
++	magiskRulePriority = 17500
++	magiskRuleProtocol = 99 // local ownership tag, not a globally reserved protocol
++	magiskRuleInvert = 2 // FIB_RULE_INVERT
++	magiskRuleMask = tsconst.LinuxBypassMarkNum
++)
++
++type magiskRuleEntry struct {
++	priority uint32
++	table uint32
++	protocol byte
++	tagSupported bool
++	exact bool
++}
++
++// The pinned netlink.Rule does not represent FRA_PROTOCOL or UID selectors.
++// Parse the wire attributes and reject all unexpected selectors. In particular
++// never infer that a rule belongs to us solely from its table or priority.
++func parseMagiskRule(family int, data []byte) (magiskRuleEntry, error) {
++	var entry magiskRuleEntry
++	if len(data) < unix.SizeofRtMsg {
++		return entry, errors.New("short policy-rule message")
++	}
++	h := nl.DeserializeRtMsg(data)
++	if int(h.Family) != family {
++		return entry, errors.New("unexpected policy-rule family")
++	}
++	entry.table = uint32(h.Table)
++	attrs, err := nl.ParseRouteAttr(data[unix.SizeofRtMsg:])
++	if err != nil {
++		return entry, err
++	}
++	var mark, mask uint32
++	var havePriority, haveMark, haveMask, haveProtocol bool
++	other := h.Src_len != 0 || h.Dst_len != 0 || h.Tos != 0 || h.Type != unix.FR_ACT_TO_TBL ||
++		h.Flags != magiskRuleInvert
++	seen := make(map[uint16]bool)
++	for _, a := range attrs {
++		typ := a.Attr.Type
++		if seen[typ] {
++			other = true
++		}
++		seen[typ] = true
++		switch typ {
++		case unix.FRA_PRIORITY, unix.FRA_TABLE, unix.FRA_FWMARK, unix.FRA_FWMASK,
++			unix.FRA_SUPPRESS_PREFIXLEN, unix.FRA_SUPPRESS_IFGROUP:
++			if len(a.Value) != 4 {
++				return entry, fmt.Errorf("invalid policy-rule attribute %d length", typ)
 +			}
- 			if rule.Mark != 0 {
- 				if r.fwmaskWorks() {
- 					args = append(args, "fwmark", fmt.Sprintf("0x%x/%s", rule.Mark, tsconst.LinuxFwmarkMask))
++			value := binary.NativeEndian.Uint32(a.Value)
++			switch typ {
++			case unix.FRA_PRIORITY:
++				entry.priority, havePriority = value, true
++			case unix.FRA_TABLE:
++				if entry.table != 0 && entry.table != value {
++					other = true
++				}
++				entry.table = value
++			case unix.FRA_FWMARK:
++				mark, haveMark = value, true
++			case unix.FRA_FWMASK:
++				mask, haveMask = value, true
++			default:
++				if value != ^uint32(0) {
++					other = true
++				}
++			}
++		case unix.FRA_PROTOCOL:
++			if len(a.Value) != 1 {
++				return entry, errors.New("invalid policy-rule protocol length")
++			}
++			entry.protocol, haveProtocol = a.Value[0], true
++		case unix.FRA_PAD:
++			// Kernel alignment padding, not a selector.
++		default:
++			other = true
++		}
++	}
++	entry.tagSupported = haveProtocol
++	entry.exact = !other && havePriority && haveMark && haveMask && haveProtocol &&
++		entry.priority == magiskRulePriority && entry.table == uint32(tailscaleRouteTable.Num) &&
++		entry.protocol == magiskRuleProtocol && mark == tsconst.LinuxBypassMarkNum && mask == magiskRuleMask
++	return entry, nil
++}
++
++func magiskRuleMessage(family int) (*nl.RtMsg, []*nl.RtAttr) {
++	h := nl.NewRtMsg()
++	// RtMsg and fib_rule_hdr have the same wire layout, but the
++	// reserved bytes must be zero, not RTPROT_BOOT or route scope.
++	h.RtMsg = unix.RtMsg{Family: uint8(family), Table: uint8(tailscaleRouteTable.Num),
++		Type: unix.FR_ACT_TO_TBL, Flags: magiskRuleInvert}
++	u32 := func(typ int, value uint32) *nl.RtAttr {
++		b := make([]byte, 4)
++		binary.NativeEndian.PutUint32(b, value)
++		return nl.NewRtAttr(typ, b)
++	}
++	return h, []*nl.RtAttr{
++		u32(unix.FRA_PRIORITY, magiskRulePriority),
++		u32(unix.FRA_TABLE, uint32(tailscaleRouteTable.Num)),
++		u32(unix.FRA_FWMARK, tsconst.LinuxBypassMarkNum),
++		u32(unix.FRA_FWMASK, magiskRuleMask),
++		nl.NewRtAttr(unix.FRA_PROTOCOL, []byte{magiskRuleProtocol}),
++	}
++}
++
++type magiskRuleOps interface {
++	list(family int) ([]magiskRuleEntry, error)
++	change(family int, add bool) error
++}
++type magiskNetlinkRules struct{}
++
++func (magiskNetlinkRules) list(family int) ([]magiskRuleEntry, error) {
++	req := nl.NewNetlinkRequest(unix.RTM_GETRULE, unix.NLM_F_DUMP)
++	h := nl.NewRtMsg()
++	h.RtMsg = unix.RtMsg{Family: uint8(family)}
++	req.AddData(h)
++	msgs, err := req.Execute(unix.NETLINK_ROUTE, unix.RTM_NEWRULE)
++	if err != nil {
++		return nil, err
++	}
++	entries := make([]magiskRuleEntry, 0, len(msgs))
++	for _, msg := range msgs {
++		entry, err := parseMagiskRule(family, msg)
++		if err != nil {
++			return nil, err
++		}
++		entries = append(entries, entry)
++	}
++	return entries, nil
++}
++
++func (magiskNetlinkRules) change(family int, add bool) error {
++	typ, flags := unix.RTM_DELRULE, unix.NLM_F_ACK
++	if add {
++		typ = unix.RTM_NEWRULE
++		flags |= unix.NLM_F_CREATE | unix.NLM_F_EXCL
++	}
++	req := nl.NewNetlinkRequest(typ, flags)
++	h, attrs := magiskRuleMessage(family)
++	req.AddData(h)
++	for _, a := range attrs {
++		req.AddData(a)
++	}
++	_, err := req.Execute(unix.NETLINK_ROUTE, 0)
++	return err
++}
++
++// Kernel rule deletion matches a subset of selectors (notably, not invert).
++// Use the protocol tag in every delete and refuse ambiguous tagged entries.
++// Untagged legacy rules are intentionally never adopted or removed.
++func magiskRuleCount(entries []magiskRuleEntry, enable bool) (int, error) {
++	count := 0
++	for _, e := range entries {
++		switch {
++		case e.exact:
++			count++
++		case e.priority == magiskRulePriority && e.protocol == magiskRuleProtocol:
++			return 0, errors.New("ambiguous tagged policy rule; refusing changes")
++		case enable && e.priority == magiskRulePriority:
++			return 0, errors.New("policy priority occupied by another rule")
++		case enable && e.priority < magiskRulePriority && e.table == uint32(tailscaleRouteTable.Num):
++			return 0, errors.New("earlier rule references Tailscale table; refusing unsafe migration")
++		}
++	}
++	return count, nil
++}
++
++func reconcileMagiskRule(ops magiskRuleOps, family int, enable bool) error {
++	entries, err := ops.list(family)
++	if err != nil {
++		return err
++	}
++	count, err := magiskRuleCount(entries, enable)
++	if err != nil {
++		return err
++	}
++	want := 0
++	if enable {
++		want = 1
++	}
++	if count == want {
++		return nil
++	}
++	if count < want {
++		tagSupported := false
++		for _, e := range entries {
++			tagSupported = tagSupported || e.tagSupported
++		}
++		if !tagSupported {
++			return errors.New("kernel rule dump does not advertise protocol tags; refusing installation")
++		}
++		if err := ops.change(family, true); err != nil && !errors.Is(err, unix.EEXIST) {
++			return err
++		}
++	} else {
++		// Bound the reconciliation to the original number of matches.
++		for count > want {
++			if err := ops.change(family, false); err != nil {
++				return err
++			}
++			entries, err = ops.list(family)
++			if err != nil {
++				return err
++			}
++			next, err := magiskRuleCount(entries, enable)
++			if err != nil {
++				return err
++			}
++			if next != count-1 {
++				return errors.New("policy rule count changed unexpectedly during deletion")
++			}
++			count = next
++		}
++	}
++	entries, err = ops.list(family)
++	if err != nil {
++		return err
++	}
++	count, err = magiskRuleCount(entries, enable)
++	if err != nil {
++		return err
++	}
++	if count != want {
++		return fmt.Errorf("policy rule count %d, want %d", count, want)
++	}
++	return nil
++}
++
++func reconcileMagiskFamilies(ops magiskRuleOps, enable, enableV6 bool) error {
++	var errs []error
++	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
++		want := enable && (family == unix.AF_INET || enableV6)
++		err := reconcileMagiskRule(ops, family, want)
++		if family == unix.AF_INET6 && !want && (errors.Is(err, unix.EAFNOSUPPORT) || errors.Is(err, unix.EPROTONOSUPPORT)) {
++			continue
++		}
++		if err != nil {
++			errs = append(errs, fmt.Errorf("policy rule family %d: %w", family, err))
++		}
++	}
++	return errors.Join(errs...)
++}
+diff --git a/wgengine/router/osrouter/policy_magisk_linux_test.go b/wgengine/router/osrouter/policy_magisk_linux_test.go
+new file mode 100644
+--- /dev/null
++++ b/wgengine/router/osrouter/policy_magisk_linux_test.go
+@@ -0,0 +1,193 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build linux && !android
++
++package osrouter
++
++import (
++	"encoding/binary"
++	"errors"
++	"slices"
++	"testing"
++
++	"github.com/tailscale/netlink/nl"
++	"golang.org/x/sys/unix"
++	"tailscale.com/tsconst"
++)
++
++func magiskTestEntry(t *testing.T, family int) magiskRuleEntry {
++	t.Helper()
++	h, attrs := magiskRuleMessage(family)
++	b := append([]byte(nil), h.Serialize()...)
++	for _, a := range attrs {
++		b = append(b, a.Serialize()...)
++	}
++	got, err := parseMagiskRule(family, b)
++	if err != nil || !got.exact {
++		t.Fatalf("encoded rule did not round-trip: %+v, %v", got, err)
++	}
++	return got
++}
++
++func TestMagiskPolicyWire(t *testing.T) {
++	if magiskRulePriority != 17500 || magiskRuleMask != 0x10000000 ||
++		tsconst.LinuxBypassMarkNum != 0x10000000 || magiskRuleMask & tsconst.LinuxFwmarkMaskNum != magiskRuleMask {
++		t.Fatal("unexpected policy constants")
++	}
++	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
++		magiskTestEntry(t, family)
++		h, attrs := magiskRuleMessage(family)
++		makeData := func(extra ...*nl.RtAttr) []byte {
++			b := append([]byte(nil), h.Serialize()...)
++			for _, a := range attrs {
++				b = append(b, a.Serialize()...)
++			}
++			for _, a := range extra {
++				b = append(b, a.Serialize()...)
++			}
++			return b
++		}
++		if h.Flags != magiskRuleInvert || h.Type != unix.FR_ACT_TO_TBL {
++			t.Fatal("incorrect rule action")
++		}
++		// A kernel dump includes disabled suppress-prefixlen.
++		b := make([]byte, 4)
++		binary.NativeEndian.PutUint32(b, ^uint32(0))
++		got, err := parseMagiskRule(family, makeData(nl.NewRtAttr(unix.FRA_SUPPRESS_PREFIXLEN, b)))
++		if err != nil || !got.exact {
++			t.Fatalf("standard kernel dump: %+v, %v", got, err)
++		}
++		for _, a := range []*nl.RtAttr{
++			nl.NewRtAttr(unix.FRA_UID_RANGE, make([]byte, 8)),
++			nl.NewRtAttr(unix.FRA_IIFNAME, []byte("wlan0\x00")),
++			nl.NewRtAttr(unix.FRA_IP_PROTO, []byte{6}),
++		} {
++			got, err := parseMagiskRule(family, makeData(a))
++			if err != nil || got.exact {
++				t.Fatalf("foreign selector accepted: %+v, %v", got, err)
++			}
++		}
++		h.Flags = 0
++		got, err = parseMagiskRule(family, makeData())
++		if err != nil || got.exact {
++			t.Fatalf("non-inverted rule accepted: %+v, %v", got, err)
++		}
++		if _, err := parseMagiskRule(family, []byte{0}); err == nil {
++			t.Fatal("short message accepted")
++		}
++	}
++}
++
++type fakeMagiskRules struct {
++	entries map[int][]magiskRuleEntry
++	owned magiskRuleEntry
++	listErr map[int]error
++	changeErr map[int]error
++	changes int
++}
++
++func (f *fakeMagiskRules) list(family int) ([]magiskRuleEntry, error) {
++	return slices.Clone(f.entries[family]), f.listErr[family]
++}
++
++func (f *fakeMagiskRules) change(family int, add bool) error {
++	f.changes++
++	if err := f.changeErr[family]; err != nil {
++		return err
++	}
++	if add {
++		f.entries[family] = append(f.entries[family], f.owned)
++		return nil
++	}
++	for i, e := range f.entries[family] {
++		if e.exact {
++			f.entries[family] = slices.Delete(f.entries[family], i, i+1)
++			return nil
++		}
++	}
++	return unix.ENOENT
++}
++
++func TestMagiskPolicyReconcile(t *testing.T) {
++	owned := magiskTestEntry(t, unix.AF_INET)
++	vendor := magiskRuleEntry{priority: 16000, table: 1003, protocol: 0, tagSupported: true}
++	for n4 := 0; n4 <= 3; n4++ {
++		for n6 := 0; n6 <= 3; n6++ {
++			f := &fakeMagiskRules{owned: owned, entries: map[int][]magiskRuleEntry{
++				unix.AF_INET: {vendor},
++				unix.AF_INET6: {vendor},
++			}}
++			for family, count := range map[int]int{unix.AF_INET: n4, unix.AF_INET6: n6} {
++				for range count {
++					f.entries[family] = append(f.entries[family], owned)
++				}
++			}
++			if err := reconcileMagiskFamilies(f, true, true); err != nil {
++				t.Fatal(err)
++			}
++			changes := f.changes
++			if err := reconcileMagiskFamilies(f, true, true); err != nil || changes != f.changes {
++				t.Fatalf("not idempotent: %v", err)
++			}
++			for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
++				if !slices.Equal(f.entries[family], []magiskRuleEntry{vendor, owned}) {
++					t.Fatalf("unexpected family %d: %v", family, f.entries[family])
++				}
++			}
++			// IPv6 becomes unavailable; remove only its own rule.
++			if err := reconcileMagiskFamilies(f, true, false); err != nil {
++				t.Fatal(err)
++			}
++			if !slices.Equal(f.entries[unix.AF_INET6], []magiskRuleEntry{vendor}) {
++				t.Fatal("IPv6 cleanup failed")
++			}
++			if err := reconcileMagiskFamilies(f, false, false); err != nil {
++				t.Fatal(err)
++			}
++			for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
++				if !slices.Equal(f.entries[family], []magiskRuleEntry{vendor}) {
++					t.Fatal("cleanup changed unrelated rules")
++				}
++			}
++		}
++	}
++	for _, collision := range []magiskRuleEntry{
++		{priority: magiskRulePriority, table: 1003, tagSupported: true},
++		{priority: magiskRulePriority, table: 52, protocol: magiskRuleProtocol, tagSupported: true},
++		{priority: 5270, table: 52, tagSupported: true},
++		{priority: 13001, table: 52, tagSupported: true},
++	} {
++		f := &fakeMagiskRules{owned: owned, entries: map[int][]magiskRuleEntry{unix.AF_INET: {vendor, collision}}}
++		if err := reconcileMagiskRule(f, unix.AF_INET, true); err == nil || f.changes != 0 {
++			t.Fatalf("collision not rejected: %+v, %v", collision, err)
++		}
++	}
++	// Ambiguous protocol tag blocks deletion even when an exact rule exists.
++	bad := owned
++	bad.exact = false
++	f := &fakeMagiskRules{owned: owned, entries: map[int][]magiskRuleEntry{unix.AF_INET: {owned, bad}}}
++	if err := reconcileMagiskRule(f, unix.AF_INET, false); err == nil || f.changes != 0 {
++		t.Fatal("ambiguous deletion not rejected")
++	}
++	f.entries[unix.AF_INET] = []magiskRuleEntry{{priority: 16000, table: 1003}}
++	if err := reconcileMagiskRule(f, unix.AF_INET, true); err == nil || f.changes != 0 {
++		t.Fatal("unsupported protocol tag not rejected")
++	}
++	f.entries = map[int][]magiskRuleEntry{unix.AF_INET: {vendor}, unix.AF_INET6: {vendor}}
++	f.changeErr = map[int]error{unix.AF_INET: errors.New("injected add failure")}
++	if err := reconcileMagiskFamilies(f, true, true); err == nil {
++		t.Fatal("add failure not reported")
++	}
++	if !slices.Equal(f.entries[unix.AF_INET6], []magiskRuleEntry{vendor, owned}) {
++		t.Fatal("IPv6 not attempted after IPv4 failure")
++	}
++	f.changeErr = nil
++	if err := reconcileMagiskFamilies(f, true, true); err != nil {
++		t.Fatal(err)
++	}
++	f.listErr = map[int]error{unix.AF_INET6: unix.EAFNOSUPPORT}
++	if err := reconcileMagiskFamilies(f, false, false); err != nil {
++		t.Fatal(err)
++	}
++}

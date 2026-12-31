@@ -25,6 +25,7 @@
           runHook preCheck
           go test -count=1 -run '^TestMagiskAndroid' ./util/osuser ./ssh/tailssh
           go test -count=1 -run '^(TestAddAndDelConnmarkSaveRule|TestMagiskFirewallMarks|TestMagiskRejectNFTables)$' ./util/linuxfw
+          go test -count=1 -run '^TestMagiskPolicy' ./wgengine/router/osrouter
           runHook postCheck
         '';
         nativeBuildInputs = prev.nativeBuildInputs ++ [ pkgs.nukeReferences ];
