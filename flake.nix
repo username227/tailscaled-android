@@ -27,6 +27,10 @@
           go test -count=1 -run '^(TestAddAndDelConnmarkSaveRule|TestMagiskFirewallMarks|TestMagiskRejectNFTables)$' ./util/linuxfw
           go test -count=1 -run '^TestMagiskPolicy' ./wgengine/router/osrouter
           go test -count=1 -run '^TestMagiskPaths$' ./paths
+          go test -count=1 ./util/osuser
+          go test -count=1 -run '^(TestMatchRule|TestEvalSSHPolicy|TestAcceptEnvPair|TestPathFromPAMEnvLine|TestExpandDefaultPathTmpl|TestIsRootUser|TestMergeForwardedEnv|TestForwardedEnvSecretNotOnArgv|TestIncubatorEnvServerOnly|TestForwardedEnvFileRoundTrip|TestParseIncubatorArgsEnvFD|TestLoadForwardedEnvLegacyEncodedEnv|TestLoadForwardedEnvSanitizesPairs|TestRootExecEnvExcludesClientEnv|TestDirectExecRootFallbackRefused)$' ./ssh/tailssh
+          go test -count=1 -run '^(TestAddAndDeleteChains|TestAddAndDeleteHooks|TestAddAndDeleteBase|TestAddAndDelLoopbackRule|TestAddAndDelSNATRule|TestEnsureSNATForDst_ipt|TestAddAndDelCGNATRules|TestDelLoopbackRuleMissing)$' ./util/linuxfw
+          go test -count=1 -run '^(TestBusyboxParseVersion|TestCIDRDiff|TestUpdateMagicsockPortChange|TestGetV6AvailableNilNFR|TestOrphanedAddrs)$' ./wgengine/router/osrouter
           runHook postCheck
         '';
         nativeBuildInputs = prev.nativeBuildInputs ++ [ pkgs.nukeReferences ];
