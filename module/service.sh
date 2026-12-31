@@ -2,7 +2,9 @@
 MODDIR=${0%/*}
 
 . "$MODDIR/prepare-state.sh" || exit 1
-prepare_state || exit 1
+prepare_state || { echo "tailscaled: unsafe state filesystem" >&2; exit 1; }
+export TMPDIR=/data/adb/tailscale/tmp
+umask 077
 
 . "$MODDIR/prepare-ca.sh" || exit 1
 prepare_ca_store || { echo "tailscaled: Android system CA store unavailable" >&2; exit 1; }
