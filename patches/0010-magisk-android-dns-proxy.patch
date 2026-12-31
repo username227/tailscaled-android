@@ -1,0 +1,462 @@
+diff --git a/net/androiddns/proxy.go b/net/androiddns/proxy.go
+new file mode 100644
+--- /dev/null
++++ b/net/androiddns/proxy.go
+@@ -0,0 +1,178 @@
++// Package androiddns accesses the Android DNS resolver from the static
++// Linux Magisk build, without changing the system's DNS configuration.
++package androiddns
++
++import (
++	"context"
++	"encoding/base64"
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"os"
++	"runtime"
++	"strings"
++	"time"
++
++	"golang.org/x/net/dns/dnsmessage"
++)
++
++const (
++	// Endpoint represents the OS-selected resolver, not an IP address.
++	Endpoint = "magisk-android-dns://default"
++	proxyPath = "/dev/socket/dnsproxyd"
++	queryTimeout = 5 * time.Second
++	maxCommand = 1024 // FrameworkListener command buffer, including NUL.
++	maxDNS = 65535
++)
++
++var enabled = func() bool {
++	if runtime.GOOS != "linux" {
++		return false
++	}
++	_, err := os.Stat("/system/bin/netd")
++	return err == nil
++}()
++
++func Enabled() bool { return enabled }
++
++// Exchange asks Android to resolve the packet on the caller's current
++// default DNS network. No explicit network ID or private-DNS bypass flag.
++func Exchange(ctx context.Context, packet []byte) ([]byte, error) {
++	return exchange(ctx, proxyPath, packet)
++}
++
++func question(packet []byte, response bool) (dnsmessage.Header, dnsmessage.Question, error) {
++	var p dnsmessage.Parser
++	h, err := p.Start(packet)
++	if err != nil {
++		return h, dnsmessage.Question{}, err
++	}
++	if h.Response != response || h.OpCode != 0 {
++		return h, dnsmessage.Question{}, errors.New("unexpected DNS message type")
++	}
++	q, err := p.Question()
++	if err != nil {
++		return h, q, err
++	}
++	if _, err := p.Question(); err != dnsmessage.ErrSectionDone {
++		return h, q, errors.New("expected exactly one DNS question")
++	}
++	return h, q, nil
++}
++
++func exchange(ctx context.Context, path string, packet []byte) ([]byte, error) {
++	h, q, err := question(packet, false)
++	if err != nil {
++		return nil, err
++	}
++	// Never send a single-label query back through Android: the module's
++	// inherited UDP/53 MagicDNS interception could redirect it to us again.
++	// Require an actual second wire label, not a dot embedded in one label.
++	if len(packet) < 14 || packet[12] == 0 || packet[12] > 63 {
++		return nil, errors.New("unsupported DNS question label")
++	}
++	next := 13 + int(packet[12])
++	if next >= len(packet) || packet[next] == 0 || packet[next] > 63 {
++		return nil, errors.New("single-label or compressed DNS query not forwarded to Android")
++	}
++	// Android 10+ dnsproxyd raw query protocol: default network, flags 0.
++	command := "resnsend 0 0 " + base64.StdEncoding.EncodeToString(packet) + "\x00"
++	if len(command) > maxCommand {
++		return nil, errors.New("DNS proxy command exceeds buffer")
++	}
++	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
++	defer cancel()
++	c, err := (&net.Dialer{}).DialContext(ctx, "unix", path)
++	if err != nil {
++		return nil, err
++	}
++	defer c.Close()
++	stop := context.AfterFunc(ctx, func() { c.Close() })
++	defer stop()
++	deadline, _ := ctx.Deadline()
++	if err := c.SetDeadline(deadline); err != nil {
++		return nil, err
++	}
++	if _, err := io.WriteString(c, command); err != nil {
++		return nil, err
++	}
++	// Match the Android client protocol: no further commands on this socket.
++	if err := c.(*net.UnixConn).CloseWrite(); err != nil {
++		return nil, err
++	}
++	var word [4]byte
++	if _, err := io.ReadFull(c, word[:]); err != nil {
++		return nil, err
++	}
++	rcode := int32(binary.BigEndian.Uint32(word[:]))
++	if rcode < 0 || rcode > 15 {
++		return nil, fmt.Errorf("Android DNS proxy status %d", rcode)
++	}
++	if _, err := io.ReadFull(c, word[:]); err != nil {
++		return nil, err
++	}
++	n := binary.BigEndian.Uint32(word[:])
++	if n < 12 || n > maxDNS {
++		return nil, fmt.Errorf("invalid Android DNS response length %d", n)
++	}
++	answer := make([]byte, int(n))
++	if _, err := io.ReadFull(c, answer); err != nil {
++		return nil, err
++	}
++	ah, aq, err := question(answer, true)
++	if err != nil {
++		return nil, err
++	}
++	if ah.ID != h.ID || int32(ah.RCode) != rcode || aq.Type != q.Type || aq.Class != q.Class ||
++		!strings.EqualFold(aq.Name.String(), q.Name.String()) {
++		return nil, errors.New("Android DNS proxy reply does not match query")
++	}
++	return answer, nil
++}
++
++// Resolver adapts the raw exchange to Go's resolver TCP framing. The address
++// supplied by Go's Linux resolv.conf machinery is intentionally ignored.
++func Resolver() *net.Resolver {
++	return &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
++		return resolverConn(ctx, Exchange)
++	}}
++}
++
++func resolverConn(ctx context.Context, query func(context.Context, []byte) ([]byte, error)) (net.Conn, error) {
++	client, server := net.Pipe()
++	go func() {
++		defer server.Close()
++		ctx, cancel := context.WithTimeout(ctx, queryTimeout)
++		defer cancel()
++		stop := context.AfterFunc(ctx, func() { server.Close() })
++		defer stop()
++		deadline, _ := ctx.Deadline()
++		if err := server.SetDeadline(deadline); err != nil {
++			return
++		}
++		var length [2]byte
++		if _, err := io.ReadFull(server, length[:]); err != nil {
++			return
++		}
++		n := int(binary.BigEndian.Uint16(length[:]))
++		if n < 12 || n > maxCommand {
++			return
++		}
++		packet := make([]byte, n)
++		if _, err := io.ReadFull(server, packet); err != nil {
++			return
++		}
++		answer, err := query(ctx, packet)
++		if err != nil || len(answer) < 12 || len(answer) > maxDNS {
++			return
++		}
++		binary.BigEndian.PutUint16(length[:], uint16(len(answer)))
++		if _, err := server.Write(length[:]); err != nil {
++			return
++		}
++		_, _ = server.Write(answer)
++	}()
++	return client, nil
++}
+diff --git a/net/androiddns/proxy_test.go b/net/androiddns/proxy_test.go
+new file mode 100644
+--- /dev/null
++++ b/net/androiddns/proxy_test.go
+@@ -0,0 +1,136 @@
++//go:build linux && !android
++
++package androiddns
++
++import (
++	"bufio"
++	"context"
++	"encoding/base64"
++	"encoding/binary"
++	"io"
++	"net"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"golang.org/x/net/dns/dnsmessage"
++)
++
++func queryPacket(t *testing.T, name string) []byte {
++	t.Helper()
++	m := dnsmessage.Message{
++		Header: dnsmessage.Header{ID: 1234, RecursionDesired: true},
++		Questions: []dnsmessage.Question{{Name: dnsmessage.MustNewName(name), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}},
++	}
++	b, err := m.Pack()
++	if err != nil {
++		t.Fatal(err)
++	}
++	return b
++}
++
++func TestMagiskDNSExchange(t *testing.T) {
++	q := queryPacket(t, "example.test.")
++	resp := append([]byte(nil), q...)
++	resp[2] |= 0x80
++	wrongQuestion := queryPacket(t, "another.test.")
++	wrongQuestion[2] |= 0x80
++	path := filepath.Join(t.TempDir(), "dns.sock")
++	l, err := net.Listen("unix", path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer l.Close()
++	for _, tc := range []struct{
++		name string
++		status int32
++		length uint32
++		reply []byte
++		ok bool
++	}{
++		{"wifi", 0, uint32(len(resp)), resp, true},
++		{"mobile", 0, uint32(len(resp)), resp, true},
++		{"unavailable", -101, 0, nil, false},
++		{"oversized", 0, 65536, nil, false},
++		{"truncated", 0, uint32(len(resp)), resp[:12], false},
++		{"wrong-id", 0, uint32(len(resp)), append([]byte{0,0}, resp[2:]...), false},
++		{"wrong-question", 0, uint32(len(wrongQuestion)), wrongQuestion, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			done := make(chan error, 1)
++			go func() {
++				c, err := l.Accept()
++				if err != nil {
++					done <- err
++					return
++				}
++				defer c.Close()
++				_ = c.SetDeadline(time.Now().Add(4*time.Second))
++				command, err := bufio.NewReader(c).ReadString(0)
++				if err != nil {
++					done <- err
++					return
++				}
++				want := "resnsend 0 0 " + base64.StdEncoding.EncodeToString(q) + "\x00"
++				if command != want {
++					done <- &net.AddrError{Err: "unexpected default-network command", Addr: command}
++					return
++				}
++				var frame [8]byte
++				binary.BigEndian.PutUint32(frame[:4], uint32(tc.status))
++				binary.BigEndian.PutUint32(frame[4:], tc.length)
++				if tc.status < 0 {
++					_, err = c.Write(frame[:4])
++				} else {
++					_, err = c.Write(append(frame[:], tc.reply...))
++				}
++				done <- err
++			}()
++			got, err := exchange(context.Background(), path, q)
++			if (err == nil) != tc.ok {
++				t.Fatalf("got %x, %v, want success %v", got, err, tc.ok)
++			}
++			if err := <-done; err != nil {
++				t.Fatal(err)
++			}
++		})
++	}
++}
++
++func TestMagiskDNSRejectSingleLabel(t *testing.T) {
++	for _, name := range []string{"printer.", "."} {
++		_, err := exchange(context.Background(), "/does/not/exist", queryPacket(t, name))
++		if err == nil || !strings.Contains(err.Error(), "label") {
++			t.Fatalf("%q: %v", name, err)
++		}
++	}
++}
++
++func TestMagiskDNSResolverConn(t *testing.T) {
++	q := queryPacket(t, "example.test.")
++	c, err := resolverConn(context.Background(), func(_ context.Context, got []byte) ([]byte, error) {
++		answer := append([]byte(nil), got...)
++		answer[2] |= 0x80
++		return answer, nil
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer c.Close()
++	var frame [2]byte
++	binary.BigEndian.PutUint16(frame[:], uint16(len(q)))
++	if _, err := c.Write(append(frame[:], q...)); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := io.ReadFull(c, frame[:]); err != nil {
++		t.Fatal(err)
++	}
++	answer := make([]byte, binary.BigEndian.Uint16(frame[:]))
++	if _, err := io.ReadFull(c, answer); err != nil {
++		t.Fatal(err)
++	}
++	if answer[2]&0x80 == 0 {
++		t.Fatal("not a DNS response")
++	}
++}
+diff --git a/net/dns/magisk_dns_linux.go b/net/dns/magisk_dns_linux.go
+new file mode 100644
+--- /dev/null
++++ b/net/dns/magisk_dns_linux.go
+@@ -0,0 +1,16 @@
++//go:build linux && !android
++
++package dns
++
++import (
++	"tailscale.com/net/androiddns"
++	"tailscale.com/types/dnstype"
++)
++
++// Don't modify Android DNS. Provide the OS-selected resolver to quad-100
++// even while offline so local MagicDNS answers are still installed.
++type magiskDNSManager struct{ noopManager }
++
++func (magiskDNSManager) GetBaseConfig() (OSConfig, error) {
++	return OSConfig{Resolvers: []*dnstype.Resolver{{Addr: androiddns.Endpoint}}}, nil
++}
+diff --git a/net/dns/magisk_dns_linux_test.go b/net/dns/magisk_dns_linux_test.go
+new file mode 100644
+--- /dev/null
++++ b/net/dns/magisk_dns_linux_test.go
+@@ -0,0 +1,27 @@
++//go:build linux && !android
++
++package dns
++
++import (
++	"testing"
++
++	"tailscale.com/net/androiddns"
++)
++
++func TestMagiskDNSBaseConfig(t *testing.T) {
++	m := magiskDNSManager{}
++	base, err := m.GetBaseConfig()
++	if err != nil {
++		t.Fatal(err)
++	}
++	rs := underlyingResolvers(base)
++	if len(rs) != 1 || rs[0].Addr != androiddns.Endpoint || len(base.Nameservers) != 0 {
++		t.Fatalf("unexpected base resolvers: %+v", base)
++	}
++	if err := m.SetDNS(OSConfig{}); err != nil {
++		t.Fatal(err)
++	}
++	if m.SupportsSplitDNS() {
++		t.Fatal("must not claim Android OS split DNS configuration support")
++	}
++}
+diff --git a/net/dns/manager_linux.go b/net/dns/manager_linux.go
+--- a/net/dns/manager_linux.go
++++ b/net/dns/manager_linux.go
+@@ -18,6 +18,7 @@
+ 	"tailscale.com/feature"
+ 	"tailscale.com/feature/buildfeatures"
+ 	"tailscale.com/health"
++	"tailscale.com/net/androiddns"
+ 	"tailscale.com/net/netaddr"
+ 	"tailscale.com/types/logger"
+ 	"tailscale.com/util/clientmetric"
+@@ -69,13 +70,11 @@
+ 		return NewNoopManager()
+ 	}
+ 
+-	// In Android, system DNS is owned by netd's DnsResolver and is only
+-	// configurable over Binder; there is no /etc/resolv.conf, so the probe
+-	// below would land on the "direct" manager, whose GetBaseConfig
+-	// failure on the missing file aborts dns.Manager.Set before the
+-	// quad-100 resolver is configured, killing MagicDNS. Use the noop
+-	// manager like the GOOS=android build does: quad-100 still serves
+-	// MagicDNS and forwards to the tailnet's resolvers.
++	// Android owns per-network DNS and Private DNS. Delegate to it.
++	if androiddns.Enabled() {
++		return magiskDNSManager{}, nil
++	}
++	// Preserve the inherited no-op fallback on unusual module environments.
+ 	if _, err := os.Stat("/data/adb/tailscale"); err == nil {
+ 		return NewNoopManager()
+ 	}
+diff --git a/net/dns/resolver/forwarder.go b/net/dns/resolver/forwarder.go
+--- a/net/dns/resolver/forwarder.go
++++ b/net/dns/resolver/forwarder.go
+@@ -31,6 +31,7 @@
+ 	"tailscale.com/feature"
+ 	"tailscale.com/feature/buildfeatures"
+ 	"tailscale.com/health"
++	"tailscale.com/net/androiddns"
+ 	"tailscale.com/net/dns/publicdns"
+ 	"tailscale.com/net/dnscache"
+ 	"tailscale.com/net/neterror"
+@@ -688,6 +689,16 @@
+ 		defer func() {
+ 			f.logf("forwarder.send(%q, %d, %v, %d) from %v [%d] = %v, %v", rr.name.Addr, fq.txid, typ, len(domain), fq.src, id, len(ret), err)
+ 		}()
++	}
++	if rr.name.Addr == androiddns.Endpoint {
++		if !androiddns.Enabled() {
++			return nil, errors.New("Android DNS proxy unavailable on this platform")
++		}
++		res, err := androiddns.Exchange(ctx, fq.packet)
++		if err != nil {
++			return nil, fmt.Errorf("%w: Android DNS proxy: %v", errServerFailure, err)
++		}
++		return checkResponseSizeAndSetTC(res, fq.packet, fq.family, f.logf), nil
+ 	}
+ 	if strings.HasPrefix(rr.name.Addr, "http://") {
+ 		if !buildfeatures.HasPeerAPIClient {
+diff --git a/net/dnscache/dnscache.go b/net/dnscache/dnscache.go
+--- a/net/dnscache/dnscache.go
++++ b/net/dnscache/dnscache.go
+@@ -23,6 +23,7 @@
+ 	"tailscale.com/envknob"
+ 	"tailscale.com/feature"
+ 	"tailscale.com/feature/buildfeatures"
++	"tailscale.com/net/androiddns"
+ 	"tailscale.com/net/bakedroots"
+ 	"tailscale.com/net/netx"
+ 	"tailscale.com/syncs"
+@@ -82,7 +83,14 @@
+ var zaddr netip.Addr
+ 
+ var single = &Resolver{
+-	Forward: &net.Resolver{PreferGo: preferGoResolver()},
++	Forward: defaultForwardResolver(),
++}
++
++func defaultForwardResolver() *net.Resolver {
++	if androiddns.Enabled() {
++		return androiddns.Resolver()
++	}
++	return &net.Resolver{PreferGo: preferGoResolver()}
+ }
+ 
+ func preferGoResolver() bool {
