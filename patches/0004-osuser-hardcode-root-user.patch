@@ -83,7 +83,7 @@ diff --git a/util/osuser/user.go b/util/osuser/user.go
 +		Gid:      "0",
 +		Username: "root",
 +		Name:     "root",
-+		HomeDir:  "/data/local/tmp",
++		HomeDir:  "/data/adb/tailscale/home",
 +	}, shell, nil
 +}
 +
@@ -139,7 +139,7 @@ new file mode 100644
 +						}
 +						return
 +					}
-+					if err != nil || u == nil || u.Username != "root" || u.Uid != "0" || u.Gid != "0" || u.HomeDir != "/data/local/tmp" || shell != mode.shell {
++					if err != nil || u == nil || u.Username != "root" || u.Uid != "0" || u.Gid != "0" || u.HomeDir != "/data/adb/tailscale/home" || shell != mode.shell {
 +						t.Fatalf("root lookup returned user=%+v shell=%q err=%v", u, shell, err)
 +					}
 +				})
@@ -181,3 +181,20 @@ new file mode 100644
 +		t.Fatalf("invalid state path returned user=%+v shell=%q err=%v", u, shell, err)
 +	}
 +}
+diff --git a/ssh/tailssh/user_unix.go b/ssh/tailssh/user_unix.go
+--- a/ssh/tailssh/user_unix.go
++++ b/ssh/tailssh/user_unix.go
+@@ -24,6 +24,13 @@
+ // GroupIds returns the list of group IDs that the user is a member of.
+ func (u *userMeta) GroupIds() ([]string, error) {
++	if u.HomeDir == "/data/adb/tailscale/home" {
++		if u.Username != "root" || u.Uid != "0" || u.Gid != "0" {
++			return nil, &os.PathError{Op: "resolve Magisk groups", Path: u.HomeDir, Err: os.ErrPermission}
++		}
++		// Do not inherit the daemon's supplementary Android groups.
++		return []string{"0"}, nil
++	}
+ 	return osuser.GetGroupIds(&u.User)
+ }
+ 
+ // isRootUser reports whether u is the superuser.
