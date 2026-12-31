@@ -3,7 +3,6 @@ osuser: restrict Magisk Android account lookup to root
 Reject unsupported names and UIDs without falling back to privileged accounts.
 
 diff --git a/util/osuser/user.go b/util/osuser/user.go
-index fccaae4..8cd21c4 100644
 --- a/util/osuser/user.go
 +++ b/util/osuser/user.go
 @@ -10,6 +10,7 @@
@@ -14,7 +13,7 @@ index fccaae4..8cd21c4 100644
  	"os/exec"
  	"os/user"
  	"reflect"
-@@ -27,33 +28,67 @@
+@@ -27,33 +28,72 @@
  // like gokrazy and non-cgo lookups, and returns the user shell. The user shell
  // lookup is best-effort and may be empty.
  func LookupByUIDWithShell(uid string) (u *user.User, shell string, err error) {
@@ -54,8 +53,13 @@ index fccaae4..8cd21c4 100644
 +var magiskStateDir = "/data/adb/tailscale"
 +
 +func lookupAndroidOrStandard(key string, byUID bool, std lookupStd, wantShell bool) (*user.User, string, error) {
-+	if _, err := os.Stat(magiskStateDir); err == nil {
++	if info, err := os.Stat(magiskStateDir); err == nil {
++		if !info.IsDir() {
++			return nil, "", fmt.Errorf("invalid Magisk state directory")
++		}
 +		return lookupAndroidRoot(key, byUID, wantShell)
++	} else if !os.IsNotExist(err) {
++		return nil, "", fmt.Errorf("detect Magisk state directory: %w", err)
 +	}
 +	return lookup(key, std, wantShell)
 +}
@@ -88,16 +92,16 @@ index fccaae4..8cd21c4 100644
  }
 diff --git a/util/osuser/user_magisk_test.go b/util/osuser/user_magisk_test.go
 new file mode 100644
-index 0000000..ba4f6e1
 --- /dev/null
 +++ b/util/osuser/user_magisk_test.go
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,86 @@
 +// Copyright (c) Tailscale Inc & contributors
 +// SPDX-License-Identifier: BSD-3-Clause
 +
 +package osuser
 +
 +import (
++	"os"
 +	"os/user"
 +	"path/filepath"
 +	"testing"
@@ -159,5 +163,21 @@ index 0000000..ba4f6e1
 +	got, shell, err := lookupAndroidOrStandard("guest", false, std, false)
 +	if got != want || shell != "" || err != nil {
 +		t.Fatalf("standard lookup returned user=%+v shell=%q err=%v", got, shell, err)
++	}
++}
++
++func TestMagiskAndroidInvalidStatePath(t *testing.T) {
++	old := magiskStateDir
++	t.Cleanup(func() { magiskStateDir = old })
++	magiskStateDir = filepath.Join(t.TempDir(), "file")
++	if err := os.WriteFile(magiskStateDir, nil, 0600); err != nil {
++		t.Fatal(err)
++	}
++	std := func(string) (*user.User, error) {
++		t.Fatal("unexpected standard lookup")
++		return nil, nil
++	}
++	if u, shell, err := lookupAndroidOrStandard("root", false, std, true); err == nil || u != nil || shell != "" {
++		t.Fatalf("invalid state path returned user=%+v shell=%q err=%v", u, shell, err)
 +	}
 +}
