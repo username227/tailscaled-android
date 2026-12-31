@@ -5,4 +5,5 @@ MODDIR=${0%/*}
 prepare_state || exit 1
 
 sh "$MODDIR/magicdns.sh" attach
+export TS_DEBUG_FIREWALL_MODE=iptables
 exec "$MODDIR/system/product/bin/tailscaled"
