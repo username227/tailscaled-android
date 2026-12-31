@@ -37,7 +37,25 @@
           go test -count=1 -run '^(TestAddAndDeleteChains|TestAddAndDeleteHooks|TestAddAndDeleteBase|TestAddAndDelLoopbackRule|TestAddAndDelSNATRule|TestEnsureSNATForDst_ipt|TestAddAndDelCGNATRules|TestDelLoopbackRuleMissing)$' ./util/linuxfw
           go test -count=1 -run '^(TestBusyboxParseVersion|TestCIDRDiff|TestUpdateMagicsockPortChange|TestGetV6AvailableNilNFR|TestOrphanedAddrs)$' ./wgengine/router/osrouter
           # Linux integration sessions otherwise use FHS paths absent in Nix.
+          # Supply a usable shell only for the current sandbox account.
+          # Preserve real getent behavior for every other account/database.
+          realGetent="$(command -v getent)"
+          testShell="$(command -v bash)"
+          testUser="$(id -un)"
+          testUID="$(id -u)"
+          mkdir -p "$TMPDIR/ssh-test-bin"
+          cat > "$TMPDIR/ssh-test-bin/getent" <<EOF
+          #!$testShell
+          set -o pipefail
+          "$realGetent" "\$@" | ${pkgs.gawk}/bin/awk -F: -v OFS=: -v user="$testUser" -v uid="$testUID" -v shell="$testShell" '
+            NF == 7 && \$1 == user && \$3 == uid && \$7 == "/noshell" { \$7 = shell }
+            { print }
+          '
+          EOF
+          chmod 0755 "$TMPDIR/ssh-test-bin/getent"
+          export PATH="$TMPDIR/ssh-test-bin:$PATH"
           export TAILSCALE_SSH_DEFAULT_PATH="$PATH"
+          test "$(getent passwd "$testUser" | cut -d: -f7)" = "$testShell"
           command -v sleep
           command -v getent
           go test -count=1 -timeout=5m -run '^(TestSSHAuthFlow|TestSSHRecordingCancelsSessionsOnUploadFailure|TestMultipleRecorders|TestSSHRecordingNonInteractive|TestSSHSFTPRecording)$' ./ssh/tailssh
