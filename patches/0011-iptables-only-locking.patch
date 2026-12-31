@@ -1,0 +1,81 @@
+diff --git a/util/linuxfw/nftables_runner.go b/util/linuxfw/nftables_runner.go
+--- a/util/linuxfw/nftables_runner.go
++++ b/util/linuxfw/nftables_runner.go
+@@ -633,7 +633,10 @@
+ // either the TS_DEBUG_FIREWALL_MODE environment variable, or the prefHint
+ // parameter, is set to one of "nftables" or "auto".
+ func New(logf logger.Logf, prefHint string) (NetfilterRunner, error) {
+-	mode := detectFirewallMode(logf, prefHint)
++	if magiskIPTablesOnly {
++		return newIPTablesRunner(logf)
++	}
++	mode := detectFirewallMode(logf, prefHint)
+ 	switch mode {
+ 	case FirewallModeIPTables:
+ 		// Note that we don't simply return an newIPTablesRunner here because it
+@@ -2415,11 +2415,15 @@
+ 
+ // NfTablesCleanUp removes all Tailscale added nftables rules.
+ // Any errors that occur are logged to the provided logf.
+-func NfTablesCleanUp(logf logger.Logf) {
+-	conn, err := nftables.New()
+-	if err != nil {
+-		logf("cleanup: nftables connection: %s", err)
+-	}
++func NfTablesCleanUp(logf logger.Logf) {
++	if magiskIPTablesOnly {
++		return
++	}
++	conn, err := nftables.New()
++	if err != nil {
++		logf("cleanup: nftables connection: %s", err)
++		return
++	}
+ 
+ 	tables, err := conn.ListTables() // both v4 and v6
+ 	if err != nil {
+diff --git a/util/linuxfw/iptables.go b/util/linuxfw/iptables.go
+--- a/util/linuxfw/iptables.go
++++ b/util/linuxfw/iptables.go
+@@ -87,7 +87,7 @@
+ // returned. The runner probes for IPv6 support once at initialization time and
+ // if not found, no IPv6 rules will be modified for the lifetime of the runner.
+ func newIPTablesRunner(logf logger.Logf) (*iptablesRunner, error) {
+-	ipt4, err := iptables.NewWithProtocol(iptables.ProtocolIPv4)
++	ipt4, err := iptables.New(iptables.IPFamily(iptables.ProtocolIPv4), iptables.Timeout(5))
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -103,7 +103,7 @@
+ 		logf("disabling tunneled IPv6 due to missing ip6tables: %v", ip6terr)
+ 	default:
+ 		supportsV6 = true
+-		ipt6, err = iptables.NewWithProtocol(iptables.ProtocolIPv6)
++		ipt6, err = iptables.New(iptables.IPFamily(iptables.ProtocolIPv6), iptables.Timeout(5))
+ 		if err != nil {
+ 			return nil, err
+ 		}
+@@ -201,7 +201,7 @@
+ // clearRules clears all the iptables rules created by Tailscale
+ // for the given protocol. If error occurs, it's logged but not returned.
+ func clearRules(proto iptables.Protocol, logf logger.Logf) error {
+-	ipt, err := iptables.NewWithProtocol(proto)
++	ipt, err := iptables.New(iptables.IPFamily(proto), iptables.Timeout(5))
+ 	if err != nil {
+ 		return err
+ 	}
+diff --git a/util/linuxfw/magisk_cleanup_test.go b/util/linuxfw/magisk_cleanup_test.go
+new file mode 100644
+--- /dev/null
++++ b/util/linuxfw/magisk_cleanup_test.go
+@@ -0,0 +1,10 @@
++package linuxfw
++
++import "testing"
++
++func TestMagiskNFTablesCleanupDisabled(t *testing.T) {
++    if !magiskIPTablesOnly {
++        t.Fatal("Magisk must use iptables only")
++    }
++    NfTablesCleanUp(func(string, ...any) { t.Fatal("unexpected nftables cleanup") })
++}

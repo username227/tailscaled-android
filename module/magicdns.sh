@@ -20,7 +20,11 @@
 set -eu
 
 MODDIR=${0%/*}
-PATH=$PATH:$MODDIR/system/product/bin
+export XTABLES_LOCKFILE=/system/etc/xtables.lock
+[ -f "$XTABLES_LOCKFILE" ] || exit 1
+iptables() {
+    "$MODDIR/system/product/bin/iptables" "$@"
+}
 Q=100.100.100.100
 BYPASS=0x10000000/0x10000000	# match the bypass bit independently
 
@@ -62,18 +66,18 @@ usage() {
 
 case $1 in
 attach)
-	iptables -w -t nat -N magicdns 2>/dev/null || iptables -w -t nat -F magicdns
-	iptables -w -t nat -A magicdns -m mark --mark $BYPASS -j RETURN
-	iptables -w -t nat -A magicdns -d $Q -j RETURN
-	iptables -w -t nat -A magicdns -m bpf --bytecode "$SINGLE_LABEL" \
+	iptables -w 5 -t nat -N magicdns 2>/dev/null || iptables -w 5 -t nat -F magicdns
+	iptables -w 5 -t nat -A magicdns -m mark --mark $BYPASS -j RETURN
+	iptables -w 5 -t nat -A magicdns -d $Q -j RETURN
+	iptables -w 5 -t nat -A magicdns -m bpf --bytecode "$SINGLE_LABEL" \
 		-j DNAT --to-destination $Q
-	iptables -w -t nat -C OUTPUT -p udp --dport 53 -j magicdns 2>/dev/null ||
-		iptables -w -t nat -I OUTPUT -p udp --dport 53 -j magicdns
+	iptables -w 5 -t nat -C OUTPUT -p udp --dport 53 -j magicdns 2>/dev/null ||
+		iptables -w 5 -t nat -I OUTPUT -p udp --dport 53 -j magicdns
 	;;
 detach)
-	iptables -w -t nat -D OUTPUT -p udp --dport 53 -j magicdns 2>/dev/null || true
-	iptables -w -t nat -F magicdns 2>/dev/null || true
-	iptables -w -t nat -X magicdns 2>/dev/null || true
+	iptables -w 5 -t nat -D OUTPUT -p udp --dport 53 -j magicdns 2>/dev/null || true
+	iptables -w 5 -t nat -F magicdns 2>/dev/null || true
+	iptables -w 5 -t nat -X magicdns 2>/dev/null || true
 	;;
 *)
 	usage

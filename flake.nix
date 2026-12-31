@@ -21,6 +21,7 @@
           ./patches/0008-netns-preserve-socket-marks.patch
           ./patches/0009-magisk-dynamic-network-selection.patch
           ./patches/0010-magisk-android-dns-proxy.patch
+          ./patches/0011-iptables-only-locking.patch
         ];
         patchFlags = [ "-p1" "--fuzz=0" ];
         # Apply only to the main build's copied vendor tree, preserving vendorHash.
@@ -40,7 +41,7 @@
           runHook preCheck
           go test -count=1 -run '^TestMagiskNetlink' github.com/tailscale/netlink/nl
           go test -count=1 -run '^TestMagiskAndroid' ./util/osuser ./ssh/tailssh
-          go test -count=1 -run '^(TestAddAndDelConnmarkSaveRule|TestMagiskFirewallMarks|TestMagiskRejectNFTables)$' ./util/linuxfw
+          go test -count=1 -run '^(TestAddAndDelConnmarkSaveRule|TestMagiskFirewallMarks|TestMagiskRejectNFTables|TestMagiskNFTablesCleanupDisabled)$' ./util/linuxfw
           go test -count=1 -run '^TestMagiskPolicy' ./wgengine/router/osrouter
           go test -count=1 -run '^TestMagiskPaths$' ./paths
           go test -count=1 ./util/osuser
@@ -87,7 +88,7 @@
 
       iptables = pkgs.pkgsStatic.iptables.overrideAttrs (prev: {
         configureFlags = (prev.configureFlags or [ ]) ++ [
-          "--with-xt-lock-name=/data/adb/tailscale/xtables.lock"
+          "--with-xt-lock-name=/system/etc/xtables.lock"
         ];
       });
 
