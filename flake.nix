@@ -22,6 +22,10 @@
         # Nixpkgs disables the full upstream suite; make our targeted
         # security regression tests mandatory for this module build.
         doCheck = true;
+        nativeCheckInputs = (prev.nativeCheckInputs or [ ]) ++ [
+          pkgs.coreutils
+          pkgs.getent
+        ];
         checkPhase = ''
           runHook preCheck
           go test -count=1 -run '^TestMagiskAndroid' ./util/osuser ./ssh/tailssh
@@ -32,6 +36,10 @@
           go test -count=1 -run '^(TestMatchRule|TestEvalSSHPolicy|TestAcceptEnvPair|TestPathFromPAMEnvLine|TestExpandDefaultPathTmpl|TestIsRootUser|TestMergeForwardedEnv|TestForwardedEnvSecretNotOnArgv|TestIncubatorEnvServerOnly|TestForwardedEnvFileRoundTrip|TestParseIncubatorArgsEnvFD|TestLoadForwardedEnvLegacyEncodedEnv|TestLoadForwardedEnvSanitizesPairs|TestRootExecEnvExcludesClientEnv|TestDirectExecRootFallbackRefused)$' ./ssh/tailssh
           go test -count=1 -run '^(TestAddAndDeleteChains|TestAddAndDeleteHooks|TestAddAndDeleteBase|TestAddAndDelLoopbackRule|TestAddAndDelSNATRule|TestEnsureSNATForDst_ipt|TestAddAndDelCGNATRules|TestDelLoopbackRuleMissing)$' ./util/linuxfw
           go test -count=1 -run '^(TestBusyboxParseVersion|TestCIDRDiff|TestUpdateMagicsockPortChange|TestGetV6AvailableNilNFR|TestOrphanedAddrs)$' ./wgengine/router/osrouter
+          # Linux integration sessions otherwise use FHS paths absent in Nix.
+          export TAILSCALE_SSH_DEFAULT_PATH="$PATH"
+          command -v sleep
+          command -v getent
           go test -count=1 -timeout=5m -run '^(TestSSHAuthFlow|TestSSHRecordingCancelsSessionsOnUploadFailure|TestMultipleRecorders|TestSSHRecordingNonInteractive|TestSSHSFTPRecording)$' ./ssh/tailssh
           runHook postCheck
         '';
