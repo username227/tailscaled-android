@@ -1,0 +1,5 @@
+# Android certificate trust — checkpoint 1.11
+
+The service exports SSL_CERT_DIR pointing to the Conscrypt APEX CA directory when present, otherwise the legacy Android system CA directory. SSL_CERT_FILE=/dev/null prevents Go's Linux bundle discovery from adding unrelated roots. Existing but empty/unreadable APEX stores fail startup rather than silently selecting legacy roots. User-added CA directories are not included. No TLS verification is disabled.
+
+The shell fixture tests selection, environment override, missing and empty stores. It uses dummy files to test discovery only; Go crypto/x509 parses actual certificates and rejects untrusted chains. Direct manual daemon invocation outside service.sh does not receive these settings. Android mount namespace visibility, system CA removal/override semantics, actual TLS verification and restart behavior after CA updates remain to be qualified. Go caches system roots per process. This does not claim equivalence with Android application trust policy.

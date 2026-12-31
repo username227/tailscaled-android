@@ -103,6 +103,13 @@
           cd source
         '';
 
+        doCheck = true;
+        checkPhase = ''
+          runHook preCheck
+          sh ${./tests/ca-store.sh} ./prepare-ca.sh
+          runHook postCheck
+        '';
+
         configurePhase = ''
           substituteInPlace module.prop \
             --subst-var version
