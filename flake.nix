@@ -24,71 +24,7 @@
         checkPhase = ''
           runHook preCheck
           go test -count=1 -run '^TestMagiskAndroid' ./util/osuser ./ssh/tailssh
-          go test -count=1 -run '^(TestAddAndDelConnmarkSaveRule|TestMagiskFirewallMarks|TestMagiskRejectNFTables)
-          runHook postCheck
-        '';
-        nativeBuildInputs = prev.nativeBuildInputs ++ [ pkgs.nukeReferences ];
-        postInstall = "wrapProgram() { return; };" + prev.postInstall;
-        postFixup = (prev.postFixup or "") + ''
-          nuke-refs $out/bin/tailscaled
-        '';
-      });
-
-      iptables = pkgs.pkgsStatic.iptables.overrideAttrs (prev: {
-        configureFlags = (prev.configureFlags or [ ]) ++ [
-          "--with-xt-lock-name=/data/adb/tailscale/xtables.lock"
-        ];
-      });
-
-      rsync = pkgs.pkgsStatic.rsync.overrideAttrs (prev: {
-        doCheck = false;
-        configureFlags = prev.configureFlags ++ [ "--disable-idn" ];
-        nativeBuildInputs = prev.nativeBuildInputs ++ [ pkgs.nukeReferences ];
-        postFixup = (prev.postFixup or "") + ''
-          nuke-refs $out/bin/rsync
-        '';
-      });
-
-      module = pkgs.stdenvNoCC.mkDerivation {
-        pname = "tailscaled-magisk";
-        version = tailscaled.version;
-        src = ./module;
-        nativeBuildInputs = [ pkgs.zip ];
-
-        unpackPhase = ''
-          cp -r $src source
-          chmod +w source
-          cd source
-        '';
-
-        configurePhase = ''
-          substituteInPlace module.prop \
-            --subst-var version
-        '';
-
-        buildPhase = ''
-          install -Dm755 -t system/product/bin \
-            ${tailscaled}/bin/tailscaled \
-            ${iptables}/bin/xtables-legacy-multi \
-            ${rsync}/bin/rsync
-        '';
-
-        installPhase = ''
-          mkdir $out
-          find . -type f -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
-          find . -type f | LC_ALL=C sort | \
-            TZ=UTC zip -X -q -@ $out/tailscaled-magisk-$version.zip
-        '';
-      };
-    in
-    {
-      packages.${system} = {
-        inherit tailscaled iptables rsync;
-        default = module;
-      };
-    };
-}
- ./util/linuxfw
+          go test -count=1 -run '^(TestAddAndDelConnmarkSaveRule|TestMagiskFirewallMarks|TestMagiskRejectNFTables)$' ./util/linuxfw
           runHook postCheck
         '';
         nativeBuildInputs = prev.nativeBuildInputs ++ [ pkgs.nukeReferences ];
