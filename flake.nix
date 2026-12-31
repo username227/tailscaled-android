@@ -18,6 +18,7 @@
           ./patches/0005-tailssh-default-path-from-init-environ.patch
           ./patches/0006-dns-noop-os-configurator-on-android.patch
           ./patches/0007-router-lifecycle-regression.patch
+          ./patches/0008-netns-preserve-socket-marks.patch
         ];
         patchFlags = [ "-p1" "--fuzz=0" ];
         # Nixpkgs disables the full upstream suite; make our targeted
@@ -63,6 +64,70 @@
           command -v sleep
           command -v getent
           go test -count=1 -timeout=5m -run '^(TestSSHAuthFlow|TestSSHRecordingCancelsSessionsOnUploadFailure|TestMultipleRecorders|TestSSHRecordingNonInteractive|TestSSHSFTPRecording)$' ./ssh/tailssh
+          go test -count=1 -run '^(TestMagiskSocketMark|TestSocketMarkWorks)
+        '';
+        nativeBuildInputs = prev.nativeBuildInputs ++ [ pkgs.nukeReferences ];
+        postInstall = "wrapProgram() { return; };" + prev.postInstall;
+        postFixup = (prev.postFixup or "") + ''
+          nuke-refs $out/bin/tailscaled
+        '';
+      });
+
+      iptables = pkgs.pkgsStatic.iptables.overrideAttrs (prev: {
+        configureFlags = (prev.configureFlags or [ ]) ++ [
+          "--with-xt-lock-name=/data/adb/tailscale/xtables.lock"
+        ];
+      });
+
+      rsync = pkgs.pkgsStatic.rsync.overrideAttrs (prev: {
+        doCheck = false;
+        configureFlags = prev.configureFlags ++ [ "--disable-idn" ];
+        nativeBuildInputs = prev.nativeBuildInputs ++ [ pkgs.nukeReferences ];
+        postFixup = (prev.postFixup or "") + ''
+          nuke-refs $out/bin/rsync
+        '';
+      });
+
+      module = pkgs.stdenvNoCC.mkDerivation {
+        pname = "tailscaled-magisk";
+        version = tailscaled.version;
+        src = ./module;
+        nativeBuildInputs = [ pkgs.zip ];
+
+        unpackPhase = ''
+          cp -r $src source
+          chmod +w source
+          cd source
+        '';
+
+        configurePhase = ''
+          substituteInPlace module.prop \
+            --subst-var version
+        '';
+
+        buildPhase = ''
+          install -Dm755 -t system/product/bin \
+            ${tailscaled}/bin/tailscaled \
+            ${iptables}/bin/xtables-legacy-multi \
+            ${rsync}/bin/rsync
+        '';
+
+        installPhase = ''
+          mkdir $out
+          find . -type f -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
+          find . -type f | LC_ALL=C sort | \
+            TZ=UTC zip -X -q -@ $out/tailscaled-magisk-$version.zip
+        '';
+      };
+    in
+    {
+      packages.${system} = {
+        inherit tailscaled iptables rsync;
+        default = module;
+      };
+    };
+}
+ ./net/netns
           runHook postCheck
         '';
         nativeBuildInputs = prev.nativeBuildInputs ++ [ pkgs.nukeReferences ];

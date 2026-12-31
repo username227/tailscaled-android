@@ -1,0 +1,75 @@
+diff --git a/net/netns/netns_linux.go b/net/netns/netns_linux.go
+--- a/net/netns/netns_linux.go
++++ b/net/netns/netns_linux.go
+@@ -112,12 +112,28 @@
+ 	return sockErr
+ }
+ 
+-func setBypassMark(fd uintptr) error {
+-	if err := unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK, tsconst.LinuxBypassMarkNum); err != nil {
+-		return fmt.Errorf("setting SO_MARK bypass: %w", err)
+-	}
+-	return nil
+-}
++func setBypassMark(fd uintptr) error {
++	return updateBypassMark(
++		func() (int, error) { return unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK) },
++		func(mark int) error { return unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK, mark) },
++	)
++}
++
++// Preserve every existing Android mark bit. Never write if reading fails.
++func updateBypassMark(get func() (int, error), set func(int) error) error {
++	mark, err := get()
++	if err != nil {
++		return fmt.Errorf("reading SO_MARK before bypass: %w", err)
++	}
++	next := int(uint32(mark) | uint32(tsconst.LinuxBypassMarkNum))
++	if uint32(next) == uint32(mark) {
++		return nil
++	}
++	if err := set(next); err != nil {
++		return fmt.Errorf("setting SO_MARK bypass: %w", err)
++	}
++	return nil
++}
+ 
+ func bindToDevice(fd uintptr) error {
+ 	ifc, err := netmon.DefaultRouteInterface()
+diff --git a/net/netns/magisk_mark_test.go b/net/netns/magisk_mark_test.go
+new file mode 100644
+--- /dev/null
++++ b/net/netns/magisk_mark_test.go
+@@ -0,0 +1,32 @@
++//go:build linux && !android
++
++package netns
++
++import (
++	"errors"
++	"testing"
++)
++
++func TestMagiskSocketMark(t *testing.T) {
++	for _, initial := range []uint32{0, 0x44b, 0x30075, 0x80000000, 0x08000000, 0x10000000, 0xffffffff} {
++		mark := initial
++		writes := 0
++		get := func() (int,error) { return int(mark),nil }
++		set := func(v int) error { writes++; mark=uint32(v); return nil }
++		if err := updateBypassMark(get,set); err != nil || mark != initial|0x10000000 {
++			t.Fatalf("initial %#x: mark %#x, err %v",initial,mark,err)
++		}
++		want := 1
++		if initial&0x10000000 != 0 { want=0 }
++		if err := updateBypassMark(get,set); err != nil || writes != want {
++			t.Fatalf("not idempotent: writes %d, err %v",writes,err)
++		}
++	}
++	sentinel := errors.New("injected failure")
++	if err := updateBypassMark(func()(int,error){return 0,sentinel},func(int)error{t.Fatal("write after read failure");return nil}); !errors.Is(err,sentinel) {
++		t.Fatal(err)
++	}
++	if err := updateBypassMark(func()(int,error){return 0,nil},func(int)error{return sentinel}); !errors.Is(err,sentinel) {
++		t.Fatal(err)
++	}
++}
