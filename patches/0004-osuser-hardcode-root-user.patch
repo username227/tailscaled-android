@@ -198,3 +198,41 @@ diff --git a/ssh/tailssh/user_unix.go b/ssh/tailssh/user_unix.go
  }
  
  // isRootUser reports whether u is the superuser.
+diff --git a/ssh/tailssh/user_magisk_test.go b/ssh/tailssh/user_magisk_test.go
+new file mode 100644
+--- /dev/null
++++ b/ssh/tailssh/user_magisk_test.go
+@@ -0,0 +1,33 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build linux && !android
++
++package tailssh
++
++import (
++	"os/user"
++	"testing"
++)
++
++func TestMagiskAndroidGroups(t *testing.T) {
++	for _, tc := range []struct {
++		name, uid, gid string
++		ok bool
++	}{
++		{"root", "0", "0", true},
++		{"shell", "0", "0", false},
++		{"root", "2000", "0", false},
++		{"root", "0", "2000", false},
++	} {
++		u := &userMeta{User: user.User{Username: tc.name, Uid: tc.uid, Gid: tc.gid, HomeDir: "/data/adb/tailscale/home"}}
++		groups, err := u.GroupIds()
++		if tc.ok {
++			if err != nil || len(groups) != 1 || groups[0] != "0" {
++				t.Fatalf("root groups=%v err=%v", groups, err)
++			}
++		} else if err == nil || groups != nil {
++			t.Fatalf("invalid identity %+v groups=%v err=%v", tc, groups, err)
++		}
++	}
++}
