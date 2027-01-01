@@ -15,6 +15,8 @@ jobs:
         run: sh tests/ca-store.sh module/prepare-ca.sh
       - name: Verify protected state filesystem
         run: sudo sh tests/state-filesystem.sh module/prepare-state.sh
+      - name: Check module shell syntax and SELinux policy invariants
+        run: sh tests/selinux-policy.sh module
       - uses: cachix/install-nix-action@v31
       - name: Build patched daemon and execute regression tests
         run: nix build --no-update-lock-file --print-build-logs .#packages.aarch64-linux.tailscaled

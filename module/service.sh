@@ -1,6 +1,10 @@
 #!/system/bin/sh
 MODDIR=${0%/*}
 
+# Record the actual Magisk service context before touching network state.
+. "$MODDIR/selinux-report.sh" || exit 1
+selinux_report >&2 || echo "tailscaled: SELinux diagnostics unavailable" >&2
+
 . "$MODDIR/prepare-state.sh" || exit 1
 prepare_state || { echo "tailscaled: unsafe state filesystem" >&2; exit 1; }
 export TMPDIR=/data/adb/tailscale/tmp
