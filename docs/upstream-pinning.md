@@ -82,7 +82,14 @@ unchanged netlink revision. Five project patches (0001, 0007, 0010,
 new upstream src_valid_mark opt-out and injectable sysctl writer; the
 firewall changes preserve the upstream IPv4-only fallback when IPv6
 backend initialization fails, alongside the Android-specific IPv6 filter
-probe and iptables lock timeout. Other patches remain byte-identical.
+probe and iptables lock timeout. The remaining project patches were initially byte-identical.
+Native CI [run 53200244424](https://github.com/username227/tailscaled-android/actions/runs/53200244424)
+verified both patch stages and vendor hash, then found that the DNS
+forwarder now returns a structured Response rather than raw bytes.
+Patch 0015 now wraps successful Android DNS packets in that structure
+without DoH metadata, preserving SERVFAIL/REFUSED racing semantics;
+its regression test also checks the new response structure. A fresh
+native run is required.
 Both former inherited base fixes are present: a6cffd0 is an ancestor;
 the empty supplementary-groups correction and its regression test are
 incorporated in the new source. The new recipe needs neither base patch.

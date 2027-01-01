@@ -1158,10 +1158,10 @@ index 8defe8f..23cb7bf 100644
  		//
  		// If there are hosts (ExtraRecords) that are not covered by an existing
 diff --git a/net/dns/resolver/forwarder.go b/net/dns/resolver/forwarder.go
-index a467436..594eb34 100644
+index ea02d9f..111decb 100644
 --- a/net/dns/resolver/forwarder.go
 +++ b/net/dns/resolver/forwarder.go
-@@ -698,7 +698,8 @@ func (f *forwarder) send(ctx context.Context, fq *forwardQuery, rr resolverAndDe
+@@ -726,7 +726,8 @@ func (f *forwarder) send(ctx context.Context, fq *forwardQuery, rr resolverAndDe
  		if err != nil {
  			return nil, fmt.Errorf("%w: Android DNS proxy: %v", errServerFailure, err)
  		}
@@ -1171,17 +1171,17 @@ index a467436..594eb34 100644
  	}
  	if strings.HasPrefix(rr.name.Addr, "http://") {
  		if !buildfeatures.HasPeerAPIClient {
-@@ -826,6 +827,16 @@ type truncatedResponseError struct {
+@@ -863,6 +864,16 @@ type truncatedResponseError struct {
  
  func (tr truncatedResponseError) Error() string { return "response truncated" }
  
 +// Apply the same resolver-racing semantics as UDP/TCP DNS.
-+func magiskDNSResponse(res []byte) ([]byte, error) {
++func magiskDNSResponse(res []byte) (*Response, error) {
 +	switch rcode := getRCode(res); rcode {
 +	case dns.RCodeServerFailure, dns.RCodeRefused:
 +		return nil, rcodeResponseError{rcode, res}
 +	default:
-+		return res, nil
++		return &Response{Bs: res}, nil
 +	}
 +}
 +
@@ -1190,7 +1190,7 @@ index a467436..594eb34 100644
  // response bytes are preserved so they can be returned to the client rather
 diff --git a/net/dns/resolver/magisk_dns_test.go b/net/dns/resolver/magisk_dns_test.go
 new file mode 100644
-index 0000000..e2009c1
+index 0000000..a792398
 --- /dev/null
 +++ b/net/dns/resolver/magisk_dns_test.go
 @@ -0,0 +1,27 @@
@@ -1216,7 +1216,7 @@ index 0000000..e2009c1
 +			if got != nil || !errors.As(err, &soft) || soft.rcode != code || string(soft.res) != string(wire) {
 +				t.Fatalf("rcode %v not treated as a retryable response: %v, %v", code, got, err)
 +			}
-+		} else if err != nil || string(got) != string(wire) {
++		} else if err != nil || got == nil || string(got.Bs) != string(wire) || got.DoHMeta != nil {
 +			t.Fatalf("rcode %v not preserved: %v, %v", code, got, err)
 +		}
 +	}
