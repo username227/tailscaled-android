@@ -8,7 +8,7 @@ permissions:
 jobs:
   validate:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - name: Verify protected state filesystem
@@ -31,8 +31,10 @@ jobs:
           tests_path="$(nix build --no-update-lock-file --out-link result-magisk-tests --print-out-paths '.#packages.aarch64-linux.tailscaled^magiskTests')"
           test -x "$tests_path/ipnserver.test"
           sudo -- "$tests_path/ipnserver.test" -test.v -test.run '^TestMagiskLocalAPIRealUnixPeers$'
-      - name: Test package validator rejection paths
-        run: python3 tests/package-validator-selftest.py
+      - name: Test package and reproducibility validator rejection paths
+        run: |
+          python3 tests/package-validator-selftest.py
+          python3 tests/reproducibility-selftest.py
       - name: Build and validate the complete Magisk ZIP
         id: module
         run: |
@@ -49,6 +51,20 @@ jobs:
           shell_path="$(nix build --no-update-lock-file --out-link result-test-shell --print-out-paths '.#packages.aarch64-linux.magiskTestShell')"
           test -x "$shell_path/bin/busybox"
           sudo python3 tests/module-hooks.py "$MAGISK_ZIP" module "$shell_path/bin/busybox"
+      - name: Check reproducibility of all shipped ARM64 binaries and module ZIP
+        id: repro
+        env:
+          MAGISK_ZIP: ${{ steps.module.outputs.zip }}
+        run: |
+          python3 tests/reproducibility.py --archive "$MAGISK_ZIP" \
+            --report-dir "$RUNNER_TEMP/tailscale-reproducibility"
+      - name: Upload ARM64 reproducibility evidence (including failures)
+        if: ${{ always() && steps.repro.outcome != 'skipped' && steps.repro.outcome != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: tailscaled-arm64-reproducibility
+          path: ${{ runner.temp }}/tailscale-reproducibility
+          if-no-files-found: error
       - name: Upload validated experimental module
         uses: actions/upload-artifact@v4
         with:
