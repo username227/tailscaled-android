@@ -8,38 +8,44 @@
       system = "aarch64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
 
+      strictPatchFlags = [ "-p1" "--fuzz=0" "--forward" ];
+      projectPatches = [
+        ./patches/0001-linuxfw-relocate-fwmark-bits-for-netd.patch
+        ./patches/0002-router-single-inverted-fwmark-ip-rule.patch
+        ./patches/0003-paths-magisk-module-layout.patch
+        ./patches/0004-osuser-hardcode-root-user.patch
+        ./patches/0005-tailssh-default-path-from-init-environ.patch
+        ./patches/0006-dns-noop-os-configurator-on-android.patch
+        ./patches/0007-router-lifecycle-regression.patch
+        ./patches/0008-netns-preserve-socket-marks.patch
+        ./patches/0009-magisk-dynamic-network-selection.patch
+        ./patches/0010-magisk-android-dns-proxy.patch
+        ./patches/0011-iptables-only-locking.patch
+        ./patches/0012-root-only-localapi.patch
+        ./patches/0013-firewall-initialization-safety.patch
+        ./patches/0014-magisk-daemon-lifecycle.patch
+        ./patches/0015-reuse-upstream-android-dns-and-ca.patch
+        ./patches/0016-magisk-firewall-routing-recovery.patch
+        ./patches/0017-magisk-ssh-localapi-security.patch
+        ./patches/0018-magisk-android-hostinfo.patch
+        ./patches/0019-magisk-ipv6-filter-probe.patch
+        ./patches/0020-magisk-missing-hook-target.patch
+      ];
+      vendorNetlinkPatches = [
+        ./patches/vendor-netlink-001-dump-safety.patch
+        ./patches/vendor-netlink-002-routing-deadlines.patch
+      ];
+
       tailscaled = pkgs.pkgsStatic.tailscale.overrideAttrs (prev: {
         name = "tailscaled-android";
         outputs = (prev.outputs or [ "out" ]) ++ [ "magiskTests" ];
-        patches = (prev.patches or [ ]) ++ [
-          ./patches/0001-linuxfw-relocate-fwmark-bits-for-netd.patch
-          ./patches/0002-router-single-inverted-fwmark-ip-rule.patch
-          ./patches/0003-paths-magisk-module-layout.patch
-          ./patches/0004-osuser-hardcode-root-user.patch
-          ./patches/0005-tailssh-default-path-from-init-environ.patch
-          ./patches/0006-dns-noop-os-configurator-on-android.patch
-          ./patches/0007-router-lifecycle-regression.patch
-          ./patches/0008-netns-preserve-socket-marks.patch
-          ./patches/0009-magisk-dynamic-network-selection.patch
-          ./patches/0010-magisk-android-dns-proxy.patch
-          ./patches/0011-iptables-only-locking.patch
-          ./patches/0012-root-only-localapi.patch
-          ./patches/0013-firewall-initialization-safety.patch
-          ./patches/0014-magisk-daemon-lifecycle.patch
-          ./patches/0015-reuse-upstream-android-dns-and-ca.patch
-          ./patches/0016-magisk-firewall-routing-recovery.patch
-          ./patches/0017-magisk-ssh-localapi-security.patch
-          ./patches/0018-magisk-android-hostinfo.patch
-          ./patches/0019-magisk-ipv6-filter-probe.patch
-          ./patches/0020-magisk-missing-hook-target.patch
-        ];
-        patchFlags = [ "-p1" "--fuzz=0" "--forward" ];
+        patches = (prev.patches or [ ]) ++ projectPatches;
+        patchFlags = strictPatchFlags;
         # Apply only to the main build's copied vendor tree, preserving vendorHash.
         postConfigure = (prev.postConfigure or "") + ''
           chmod u+w vendor/github.com/tailscale/netlink/nl
           chmod u+w vendor/github.com/tailscale/netlink/nl/nl_linux.go
-          patch -d vendor/github.com/tailscale/netlink -p1 --fuzz=0 --forward < ${./patches/vendor-netlink-001-dump-safety.patch}
-          patch -d vendor/github.com/tailscale/netlink -p1 --fuzz=0 --forward < ${./patches/vendor-netlink-002-routing-deadlines.patch}
+          ${pkgs.lib.concatMapStringsSep "\n" (p: "patch -d vendor/github.com/tailscale/netlink ${pkgs.lib.escapeShellArgs strictPatchFlags} < ${p}") vendorNetlinkPatches}
         '';
         # Nixpkgs disables the full upstream suite; make our targeted
         # security regression tests mandatory for this module build.
@@ -103,6 +109,20 @@
         '';
       });
 
+      # Realize the exact build inputs, not independently downloaded versions
+      # or a second hand-maintained patch list. Source and vendor manifests are
+      # separate so a source conflict is reported before Go vendoring starts.
+      patchManifest = stage: source: patches: pkgs.writeText "tailscale-${stage}-patch-inputs.json" (
+        builtins.toJSON {
+          inherit stage source patches;
+          version = tailscaled.version;
+          flags = strictPatchFlags;
+          nixpkgsRev = (builtins.fromJSON (builtins.readFile ./flake.lock)).nodes.nixpkgs.locked.rev;
+        }
+      );
+      patchSourceManifest = patchManifest "source" tailscaled.src tailscaled.patches;
+      patchVendorManifest = patchManifest "vendor-netlink" "${tailscaled.goModules}/github.com/tailscale/netlink" vendorNetlinkPatches;
+
       iptables = pkgs.pkgsStatic.iptables.overrideAttrs (prev: {
         configureFlags = (prev.configureFlags or [ ]) ++ [
           "--with-xt-lock-name=/system/etc/xtables.lock"
@@ -161,10 +181,13 @@
           python3 ${./tests/package-validation.py} "$out/tailscaled-magisk-$version.zip" ${./module}
         '';
       };
+      patchInventory = builtins.filter (name: pkgs.lib.hasSuffix ".patch" name)
+        (builtins.attrNames (builtins.readDir ./patches));
     in
+    assert pkgs.lib.sort builtins.lessThan (map builtins.baseNameOf (projectPatches ++ vendorNetlinkPatches)) == patchInventory;
     {
       packages.${system} = {
-        inherit tailscaled iptables rsync;
+        inherit tailscaled iptables rsync patchSourceManifest patchVendorManifest;
         # Test-only: real static shell/applets for the isolated hook fixture.
         magiskTestShell = pkgs.pkgsStatic.busybox;
         default = module;

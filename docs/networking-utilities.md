@@ -1,7 +1,8 @@
 # Checkpoint 2.5 — bundled networking utilities
 
-**Status (2027-01-01): audit and installed-device capability checks passed;
-expanded native CI smoke pending.** No utility version, runtime configuration,
+**Status (2027-01-01): complete for the checkpoint audit and available
+qualification.** [Native ARM64 CI run 53191033542](https://github.com/username227/tailscaled-android/actions/runs/53191033542)
+passed the expanded utility smoke and reproducibility gates for `b543d1f`. No utility version, runtime configuration,
 upstream patch, installer or module version was changed.
 
 ## Pinned build and inventory
@@ -74,8 +75,8 @@ and mtime. Verify bytes, mode, timestamp and relative symlink. No SSH,
 network connection, daemon, privileged firewall rule or user file is
 involved. The test deliberately does not claim a full upstream rsync
 suite or prove compression negotiation with a remote peer. Local rsync
-3.5.3 exercised the fixture successfully; the new native CI run must
-exercise the exact shipped 3.5.2 binary. The validator now has 19 local
+3.5.3 exercised the fixture successfully; native CI run 53191033542
+also passed with the exact shipped 3.5.2 binary. The validator now has 19 local
 fixtures, including missing/negative feature cases; all pass, together
 with 14 reproducibility fixtures and shell lifecycle/SELinux checks.
 

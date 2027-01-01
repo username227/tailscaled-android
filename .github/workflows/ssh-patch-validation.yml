@@ -1,7 +1,9 @@
 name: SSH patch validation
 on:
   push:
-    branches: [fix/ssh-root-lookup, fix/android-firewall-marks]
+    branches: [master, fix/ssh-root-lookup, fix/android-firewall-marks]
+  pull_request:
+    branches: [master, fix/ssh-root-lookup, fix/android-firewall-marks]
   workflow_dispatch:
 permissions:
   contents: read
@@ -10,7 +12,9 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Verify protected state filesystem
         run: |
           sudo sh tests/state-filesystem.sh module/prepare-state.sh
@@ -21,7 +25,32 @@ jobs:
         run: sh tests/selinux-policy.sh module
       - name: Verify lifecycle script invariants
         run: sh tests/lifecycle-scripts.sh module
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+      - name: Check ordered patches against the locked upstream source
+        id: source_patches
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/tailscale-patch-evidence/source"
+          mkdir -p "$evidence"
+          python3 tests/patch-applicability-selftest.py 2>&1 | tee "$evidence/selftest.log"
+          nix build --no-update-lock-file --print-build-logs --out-link result-source-patches \
+            '.#packages.aarch64-linux.patchSourceManifest' 2>&1 | tee "$evidence/realize.log"
+          python3 tests/patch-applicability.py result-source-patches "$evidence"
+      - name: Check ordered vendor patches against locked Go dependencies
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/tailscale-patch-evidence/vendor-netlink"
+          mkdir -p "$evidence"
+          nix build --no-update-lock-file --print-build-logs --out-link result-vendor-patches \
+            '.#packages.aarch64-linux.patchVendorManifest' 2>&1 | tee "$evidence/realize.log"
+          python3 tests/patch-applicability.py result-vendor-patches "$evidence"
+      - name: Upload patch applicability evidence (including failures)
+        if: ${{ always() && steps.source_patches.outcome != 'skipped' && steps.source_patches.outcome != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: tailscaled-patch-applicability
+          path: ${{ runner.temp }}/tailscale-patch-evidence
+          if-no-files-found: error
       - name: Build patched daemon and execute regression tests
         run: nix build --no-update-lock-file --print-build-logs .#packages.aarch64-linux.tailscaled
       - name: Verify real root and non-root LocalAPI Unix credentials
@@ -60,13 +89,16 @@ jobs:
             --report-dir "$RUNNER_TEMP/tailscale-reproducibility"
       - name: Upload ARM64 reproducibility evidence (including failures)
         if: ${{ always() && steps.repro.outcome != 'skipped' && steps.repro.outcome != '' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: tailscaled-arm64-reproducibility
           path: ${{ runner.temp }}/tailscale-reproducibility
           if-no-files-found: error
+      - name: Verify the committed lock file was not modified
+        run: git diff --exit-code HEAD -- flake.lock
       - name: Upload validated experimental module
-        uses: actions/upload-artifact@v4
+        if: ${{ success() && github.event_name != 'pull_request' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: tailscaled-magisk-experimental
           path: ${{ steps.module.outputs.zip }}
