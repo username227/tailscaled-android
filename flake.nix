@@ -29,6 +29,7 @@
           ./patches/0015-reuse-upstream-android-dns-and-ca.patch
           ./patches/0016-magisk-firewall-routing-recovery.patch
           ./patches/0017-magisk-ssh-localapi-security.patch
+          ./patches/0018-magisk-android-hostinfo.patch
         ];
         patchFlags = [ "-p1" "--fuzz=0" "--forward" ];
         # Apply only to the main build's copied vendor tree, preserving vendorHash.
@@ -55,7 +56,7 @@
             ./wgengine/router/osrouter ./paths ./cmd/tailscaled \
             ./cmd/tailscale/cli ./net/netns ./net/netmon \
             ./net/androiddns ./net/dns ./net/dns/resolver \
-            ./feature/androiddns ./feature/androidbin ./ipn/ipnserver
+            ./feature/androiddns ./feature/androidbin ./ipn/ipnserver ./hostinfo
           go test -count=1 ./util/osuser
           go test -count=1 -run '^TestAddAndDelConnmarkSaveRule$' ./util/linuxfw
           go test -count=1 -run '^(TestMatchRule|TestEvalSSHPolicy|TestAcceptEnvPair|TestPathFromPAMEnvLine|TestExpandDefaultPathTmpl|TestIsRootUser|TestMergeForwardedEnv|TestForwardedEnvSecretNotOnArgv|TestIncubatorEnvServerOnly|TestForwardedEnvFileRoundTrip|TestParseIncubatorArgsEnvFD|TestLoadForwardedEnvLegacyEncodedEnv|TestLoadForwardedEnvSanitizesPairs|TestRootExecEnvExcludesClientEnv|TestDirectExecRootFallbackRefused)$' ./ssh/tailssh

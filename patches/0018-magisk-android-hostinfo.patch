@@ -1,0 +1,159 @@
+diff --git a/hostinfo/hostinfo_magisk_linux.go b/hostinfo/hostinfo_magisk_linux.go
+new file mode 100644
+index 0000000..677dd78
+--- /dev/null
++++ b/hostinfo/hostinfo_magisk_linux.go
+@@ -0,0 +1,79 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build linux && !android
++
++package hostinfo
++
++import (
++	"context"
++	"os/exec"
++	"strings"
++	"sync"
++	"time"
++	"unicode"
++
++	"tailscale.com/tailcfg"
++	"tailscale.com/util/osuser"
++)
++
++// The standalone daemon is built for Linux to retain its Linux TUN/routing
++// and SSH implementations. The control plane, however, must see the actual
++// Android host (including when migrating an existing Android node identity).
++// Do not change runtime.GOOS, version.OS, or envknob.GOOS globally.
++type magiskPlatformInfo struct {
++	android bool
++	release string
++	model   string
++}
++
++func readMagiskProperty(name string) string {
++	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
++	defer cancel()
++	// Query only system properties using the absolute system binary, never
++	// the caller's PATH or a shell.
++	out, err := exec.CommandContext(ctx, "/system/bin/getprop", name).Output()
++	if err != nil {
++		return ""
++	}
++	s := strings.TrimSpace(string(out))
++	if len(s) > 256 || strings.IndexFunc(s, unicode.IsControl) >= 0 {
++		return ""
++	}
++	return s
++}
++
++func loadMagiskPlatformInfo(isAndroid func() bool, getprop func(string) string) magiskPlatformInfo {
++	if !isAndroid() {
++		return magiskPlatformInfo{}
++	}
++	return magiskPlatformInfo{
++		android: true,
++		release: getprop("ro.build.version.release"),
++		model:   getprop("ro.product.model"),
++	}
++}
++
++var magiskPlatform = sync.OnceValue(func() magiskPlatformInfo {
++	return loadMagiskPlatformInfo(osuser.IsMagiskAndroid, readMagiskProperty)
++})
++
++func init() {
++	// Hook only host metadata, not build/runtime platform capabilities.
++	RegisterHostinfoNewHook(func(hi *tailcfg.Hostinfo) {
++		info := magiskPlatform()
++		if !info.android {
++			return
++		}
++		hi.OS = "android"
++		// When getprop is unavailable, leave these unknown; reporting the
++		// Linux kernel version as an Android release would be misleading.
++		hi.OSVersion = info.release
++		hi.DeviceModel = info.model
++		hi.Distro = ""
++		hi.DistroVersion = ""
++		hi.DistroCodeName = ""
++		hi.Package = ""
++		hi.Desktop = ""
++	})
++}
+diff --git a/hostinfo/hostinfo_magisk_linux_test.go b/hostinfo/hostinfo_magisk_linux_test.go
+new file mode 100644
+index 0000000..0ca219f
+--- /dev/null
++++ b/hostinfo/hostinfo_magisk_linux_test.go
+@@ -0,0 +1,68 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build linux && !android
++
++package hostinfo
++
++import (
++	"runtime"
++	"testing"
++
++	"tailscale.com/version"
++)
++
++func TestMagiskAndroidHostinfoNew(t *testing.T) {
++	old := magiskPlatform
++	t.Cleanup(func() { magiskPlatform = old })
++
++	// Exercise the real constructor used by the register/map client.
++	magiskPlatform = func() magiskPlatformInfo {
++		return magiskPlatformInfo{android: true, release: "17", model: "fixture phone"}
++	}
++	hi := New()
++	if hi.OS != "android" || hi.OSVersion != "17" || hi.DeviceModel != "fixture phone" {
++		t.Fatalf("incorrect Android host metadata: OS=%q version=%q model=%q", hi.OS, hi.OSVersion, hi.DeviceModel)
++	}
++	if hi.Distro != "" || hi.DistroVersion != "" || hi.DistroCodeName != "" || hi.Package != "" || hi.Desktop != "" {
++		t.Fatal("Android host metadata retained Linux distribution or desktop fields")
++	}
++	if runtime.GOOS != "linux" || version.OS() != "linux" {
++		t.Fatal("host metadata hook changed daemon build/runtime platform")
++	}
++
++	// Missing getprop information must not regress to a kernel-version
++	// string (or report a Linux host).
++	magiskPlatform = func() magiskPlatformInfo { return magiskPlatformInfo{android: true} }
++	if hi := New(); hi.OS != "android" || hi.OSVersion != "" || hi.DeviceModel != "" {
++		t.Fatalf("unexpected Android fallback metadata: OS=%q version=%q model=%q", hi.OS, hi.OSVersion, hi.DeviceModel)
++	}
++
++	magiskPlatform = func() magiskPlatformInfo { return magiskPlatformInfo{} }
++	if hi := New(); hi.OS != version.OS() {
++		t.Fatalf("ordinary Linux metadata changed: OS=%q", hi.OS)
++	}
++}
++
++func TestMagiskAndroidHostinfoProperties(t *testing.T) {
++	get := func(name string) string {
++		switch name {
++		case "ro.build.version.release":
++			return "17"
++		case "ro.product.model":
++			return "fixture phone"
++		default:
++			t.Fatalf("unexpected property: %s", name)
++			return ""
++		}
++	}
++	if got := loadMagiskPlatformInfo(func() bool { return true }, get); got != (magiskPlatformInfo{true, "17", "fixture phone"}) {
++		t.Fatalf("incorrect platform info: %+v", got)
++	}
++	if got := loadMagiskPlatformInfo(func() bool { return false }, func(string) string {
++		t.Fatal("non-Android host must not query getprop")
++		return ""
++	}); got != (magiskPlatformInfo{}) {
++		t.Fatalf("incorrect Linux platform info: %+v", got)
++	}
++}
