@@ -177,10 +177,10 @@ index 0000000..f605fd9
 +}
 diff --git a/cmd/tailscaled/magisk_storage_linux_test.go b/cmd/tailscaled/magisk_storage_linux_test.go
 new file mode 100644
-index 0000000..baa376f
+index 0000000..e0c0bdf
 --- /dev/null
 +++ b/cmd/tailscaled/magisk_storage_linux_test.go
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,79 @@
 +//go:build linux && !android
 +
 +package main
@@ -194,6 +194,9 @@ index 0000000..baa376f
 +
 +func TestMagiskStoragePrivatePaths(t *testing.T) {
 +	root := t.TempDir()
++	// testing.TempDir's mode is not a contract; establish the actual
++	// private-storage fixture independently of the Go version and umask.
++	if err := os.Chmod(root, 0700); err != nil { t.Fatal(err) }
 +	uid := uint32(os.Geteuid())
 +	for _, name := range []string{"home","tmp","run"} {
 +		if err := os.Mkdir(filepath.Join(root,name),0700); err != nil { t.Fatal(err) }
@@ -201,6 +204,9 @@ index 0000000..baa376f
 +	state := filepath.Join(root,"tailscaled.state")
 +	socket := filepath.Join(root,"run","tailscaled.sock")
 +	if err := validateMagiskStorage(root,root,state,socket,uid); err != nil { t.Fatal(err) }
++	if err := os.Chmod(root,0755); err != nil { t.Fatal(err) }
++	if validateMagiskStorage(root,root,state,socket,uid) == nil { t.Fatal("accepted non-private storage root") }
++	if err := os.Chmod(root,0700); err != nil { t.Fatal(err) }
 +	if err := validateMagiskStorage(root,root,"mem:",socket,uid); err != nil { t.Fatal(err) }
 +	for _, path := range []string{"relative","/tmp/outside",root+"/../outside",root+"/run/../state"} {
 +		if validateMagiskStorage(root,root,path,socket,uid) == nil { t.Errorf("unsafe state path %q",path) }
