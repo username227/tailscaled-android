@@ -1,0 +1,95 @@
+diff --git a/ipn/ipnserver/server.go b/ipn/ipnserver/server.go
+--- a/ipn/ipnserver/server.go
++++ b/ipn/ipnserver/server.go
+@@ -148,9 +148,14 @@
+ 	json.NewEncoder(w).Encode(res)
+ }
+ 
+-func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
+-	ctx := r.Context()
+-	if r.Method == "CONNECT" {
++func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
++	ctx := r.Context()
++	// The Magisk daemon is root-only, including pre-backend endpoints.
++	if runtime.GOOS == "linux" && !magiskLocalAPIAllowed(ctx) {
++		http.Error(w, "root Unix peer required", http.StatusUnauthorized)
++		return
++	}
++	if r.Method == "CONNECT" {
+ 		if envknob.GOOS() == "windows" {
+ 			// For the GUI client when using an exit node. See docs on handleProxyConnectConn.
+ 			s.handleProxyConnectConn(w, r)
+diff --git a/ipn/ipnserver/magisk_localapi.go b/ipn/ipnserver/magisk_localapi.go
+new file mode 100644
+--- /dev/null
++++ b/ipn/ipnserver/magisk_localapi.go
+@@ -0,0 +1,26 @@
++package ipnserver
++
++import "context"
++
++// Require kernel-derived Unix peer credentials, not operator settings,
++// HTTP headers, or a username lookup.
++func magiskLocalAPIAllowed(ctx context.Context) bool {
++    a, err := actorFromContext(ctx)
++    if err != nil {
++        return false
++    }
++    peer, ok := a.(*actor)
++    if !ok || peer == nil || peer.ci == nil || !peer.ci.IsUnixSock() {
++        return false
++    }
++    creds := peer.ci.Creds()
++    if creds == nil {
++        return false
++    }
++    uid, ok := creds.UserID()
++    return magiskRootUID(uid, ok)
++}
++
++func magiskRootUID(uid string, known bool) bool {
++    return known && uid == "0"
++}
+diff --git a/ipn/ipnserver/magisk_localapi_test.go b/ipn/ipnserver/magisk_localapi_test.go
+new file mode 100644
+--- /dev/null
++++ b/ipn/ipnserver/magisk_localapi_test.go
+@@ -0,0 +1,38 @@
++//go:build linux && !android
++
++package ipnserver
++
++import (
++    "context"
++    "net/http"
++    "net/http/httptest"
++    "testing"
++)
++
++func TestMagiskLocalAPIUID(t *testing.T) {
++    for _, tc := range []struct { uid string; known, want bool }{
++        {"0", true, true}, {"0", false, false}, {"1000", true, false},
++        {"2000", true, false}, {"10123", true, false}, {"", true, false},
++        {"root", true, false},
++    } {
++        if got := magiskRootUID(tc.uid, tc.known); got != tc.want {
++            t.Fatalf("uid %q known %v: got %v", tc.uid, tc.known, got)
++        }
++    }
++}
++
++func TestMagiskLocalAPIRejectBeforeBackend(t *testing.T) {
++    s := new(Server)
++    for _, path := range []string{"/server-status", "/localapi/v0/status", "/localapi/v0/prefs", "/"} {
++        req := httptest.NewRequest(http.MethodGet, path, nil)
++        req.Header.Set("X-UID", "0")
++        w := httptest.NewRecorder()
++        s.serveHTTP(w, req)
++        if w.Code != http.StatusUnauthorized {
++            t.Fatalf("%s: got %d", path, w.Code)
++        }
++    }
++    if magiskLocalAPIAllowed(context.Background()) {
++        t.Fatal("missing identity accepted")
++    }
++}

@@ -22,6 +22,7 @@
           ./patches/0009-magisk-dynamic-network-selection.patch
           ./patches/0010-magisk-android-dns-proxy.patch
           ./patches/0011-iptables-only-locking.patch
+          ./patches/0012-root-only-localapi.patch
         ];
         patchFlags = [ "-p1" "--fuzz=0" ];
         # Apply only to the main build's copied vendor tree, preserving vendorHash.
@@ -77,6 +78,7 @@
           go test -count=1 -run '^(TestMagiskSocketMark|TestMagiskNetworkSocketControl|TestSocketMarkWorks)$' ./net/netns
           go test -count=1 -run '^(TestMagiskPolicyRouteRequest|TestMagiskPolicyRouteResult|TestMagiskPolicyRouteChange|TestMagiskPolicyRuleNotifications|TestIgnoreDuplicateNEWADDR|TestGoogleCloudRunDefaultRouteInterface|TestExtremelyLongProcNetRoute|TestAwsAppRunnerDefaultRouteInterface)$' ./net/netmon
           go test -count=1 -run '^TestMagiskDNS' ./net/androiddns ./net/dns
+          go test -count=1 -run '^TestMagiskLocalAPI' ./ipn/ipnserver
           runHook postCheck
         '';
         nativeBuildInputs = prev.nativeBuildInputs ++ [ pkgs.nukeReferences ];
