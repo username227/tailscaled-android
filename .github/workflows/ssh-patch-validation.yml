@@ -22,5 +22,8 @@ jobs:
         run: nix build --no-update-lock-file --print-build-logs .#packages.aarch64-linux.tailscaled
       - name: Verify real root and non-root LocalAPI Unix credentials
         run: |
-          nix build --no-update-lock-file --out-link result-magisk-tests '.#packages.aarch64-linux.tailscaled^magiskTests'
-          sudo ./result-magisk-tests/ipnserver.test -test.v -test.run '^TestMagiskLocalAPIRealUnixPeers$'
+          # Nix may suffix symlinks for non-default outputs. Use the exact
+          # store path reported by the build rather than assuming a link name.
+          tests_path="$(nix build --no-update-lock-file --out-link result-magisk-tests --print-out-paths '.#packages.aarch64-linux.tailscaled^magiskTests')"
+          test -x "$tests_path/ipnserver.test"
+          sudo -- "$tests_path/ipnserver.test" -test.v -test.run '^TestMagiskLocalAPIRealUnixPeers$'
