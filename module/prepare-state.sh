@@ -40,7 +40,10 @@ prepare_state() (
         [ "$(stat -c %u "$dir")" = 0 ] || return 1
         mode=$(stat -c %a "$dir") || return 1
         [ "$((0$mode & 022))" = 0 ] || return 1
-        chown 0:0 "$dir" && chmod 0700 "$dir" || return 1
+        # An explicit leading zero clears inherited set-ID directory bits
+        # with GNU chmod as well as Android's chmod. Verify the result.
+        chown 0:0 "$dir" && chmod 00700 "$dir" || return 1
+        [ "$(stat -c %u:%g:%a "$dir")" = 0:0:700 ] || return 1
     done
     state_file="$state_dir/tailscaled.state"
     [ ! -L "$state_file" ] || return 1

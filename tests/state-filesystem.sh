@@ -56,6 +56,12 @@ reject
 chmod 755 "$parent"
 prepare_state "$parent"
 
+# Inherited set-ID bits on private root-owned directories must be cleared.
+chmod 02700 "$state/home"
+test "$(stat -c %a "$state/home")" = 2700
+prepare_state "$parent"
+test "$(stat -c %a "$state/home")" = 700
+
 # Root-owned ancestor must still be protected.
 chmod 777 "$root"
 reject
@@ -77,13 +83,20 @@ done
 chmod 770 "$root"
 prepare_state "$parent"
 test "$(stat -c %u:%g:%a "$root")" = 1000:1000:770
+echo "Android 0771 and 0770 ancestor fixtures passed"
 
 # Reject unsafe Android parent modes and unrelated ownership/group.
 for mode in 777 775 1771 2771 4771; do
+    # GNU chmod otherwise preserves directory set-ID bits, which would
+    # contaminate the next fixture even though the requested mode differs.
+    chmod 00771 "$root"
     chmod "$mode" "$root"
+    test "$(stat -c %a "$root")" = "$mode"
     reject
 done
-chmod 771 "$root"
+chmod 00771 "$root"
+test "$(stat -c %a "$root")" = 771
+echo "Android unsafe ancestor mode rejection fixtures passed"
 chown 1000:1001 "$root"
 reject
 chown 1001:1000 "$root"
