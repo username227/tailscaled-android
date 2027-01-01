@@ -12,6 +12,7 @@ import zipfile
 
 BIN = "system/product/bin/"
 BINARIES = tuple(BIN + name for name in ("tailscaled", "xtables-legacy-multi", "rsync"))
+ANDROID_PAGE_SIZE = 16 * 1024
 EXEC_SCRIPTS = {"META-INF/com/google/android/update-binary", "service.sh", "uninstall.sh"}
 
 
@@ -30,11 +31,20 @@ def check_static_arm64(name, data):
     require(phsize == 56 and phnum > 0 and phoff + phsize * phnum <= len(data),
             f"{name}: invalid program headers")
     has_executable_load = False
+    load_alignments = []
     for i in range(phnum):
-        typ, flags, offset, _, _, size, _, _ = struct.unpack_from("<IIQQQQQQ", data, phoff + i * phsize)
+        typ, flags, offset, vaddr, _, size, memsz, align = struct.unpack_from(
+            "<IIQQQQQQ", data, phoff + i * phsize)
         require(offset + size <= len(data), f"{name}: invalid program segment")
-        if typ == 1 and flags & 1:
-            has_executable_load = True
+        if typ == 1:  # PT_LOAD, including data and read-only segments.
+            require(size <= memsz, f"{name}: PT_LOAD {i} filesz exceeds memsz")
+            require(align >= ANDROID_PAGE_SIZE and align & (align - 1) == 0,
+                    f"{name}: PT_LOAD {i} alignment {align:#x} is not a power of two >= 16 KiB")
+            require((vaddr - offset) % align == 0,
+                    f"{name}: PT_LOAD {i} file offset/virtual address not congruent modulo {align:#x}")
+            load_alignments.append(align)
+            if flags & 1:
+                has_executable_load = True
         require(typ != 3, f"{name}: dynamically loaded interpreter")
         if typ == 2:
             require(size % 16 == 0, f"{name}: malformed dynamic table")
@@ -44,6 +54,8 @@ def check_static_arm64(name, data):
                     break
                 require(tag != 1, f"{name}: has DT_NEEDED shared library")
     require(has_executable_load, f"{name}: no executable load segment")
+    print(f"{name}: {len(load_alignments)} PT_LOAD segment(s), minimum alignment "
+          f"{min(load_alignments):#x}; 4/16 KiB ELF alignment and congruence verified")
 
 
 def verify_archive(archive, source, destination):

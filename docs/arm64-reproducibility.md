@@ -1,6 +1,14 @@
 # Checkpoint 2.3 — reproducible ARM64 builds
 
-**Status: gate implemented; native CI result pending (2027-01-01).**
+**Status: Complete (2027-01-01).** Native ARM64 CI passed at commit
+`7e56b12b274bce5bafa4f4e249bc1e8dfcf51db9`
+([run 53169098365](https://github.com/username227/tailscaled-android/actions/runs/53169098365)).
+The earlier run for `fcc96e7` failed on versioned Nix derivation JSON;
+the corrected parser and rejection-path tests, full validation job,
+rebuild check and evidence upload succeeded. The experimental module and
+`tailscaled-arm64-reproducibility` artifacts were published by that run.
+This is the same-input, single-native-runner gate described below, not a
+claim of independent cross-host or from-bootstrap reproducibility.
 Checkpoint 2.2 selected Nix and native ARM64 CI. Reproducibility is a
 separate requirement from pinning inputs, compiling successfully, or
 running the existing test suite. No switch to a second build system.
