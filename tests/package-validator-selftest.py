@@ -144,5 +144,51 @@ class ArchiveTests(unittest.TestCase):
             self.validate()
 
 
+class UtilityFeatureTests(unittest.TestCase):
+    rsync_report = """rsync version 3.5.2 protocol version 33
+Capabilities:
+    64-bit files, symlinks, hardlinks, IPv6, xattrs, ACLs, iconv, no IDN
+Optimizations:
+    openssl-crypto
+Checksum list:
+    xxh128 md5
+Compress list:
+    zstd lz4 zlib
+Daemon auth list:
+    md5
+"""
+
+    def query(self, name, args):
+        if name == "rsync":
+            return self.rsync_report
+        for kind, extension, options in validator["XTABLES_FEATURES"]:
+            if args == [kind, extension, "--help"]:
+                return " ".join(options)
+        self.fail(f"unexpected query {name} {args}")
+
+    def test_expected_features(self):
+        validator["check_utility_features"](self.query)
+
+    def test_missing_ipv6_match_rejected(self):
+        def query(name, args):
+            if name == "ip6tables" and args[1] == "connmark":
+                return "no matching options"
+            return self.query(name, args)
+        with self.assertRaisesRegex(AssertionError, "ip6tables: missing connmark"):
+            validator["check_utility_features"](query)
+
+    def test_negative_capability_rejected(self):
+        for before, after in (("xattrs", "no xattrs"), ("ACLs", "no ACLs"),
+                              ("openssl-crypto", "no openssl-crypto"),
+                              ("no IDN", "IDN"), ("xxh128 md5", "xxh128"),
+                              ("zstd lz4 zlib", "zstd zlib")):
+            with self.subTest(removed=before):
+                def query(name, args):
+                    result = self.query(name, args)
+                    return result.replace(before, after) if name == "rsync" else result
+                with self.assertRaises(AssertionError):
+                    validator["check_utility_features"](query)
+
+
 if __name__ == "__main__":
     unittest.main()

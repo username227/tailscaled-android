@@ -1,8 +1,7 @@
 # Checkpoint 2.4 — Android 4 KiB and 16 KiB page-size compatibility
 
-**Status: static package gate implemented; installed Android 4 KiB
-smoke passed; native CI and 16 KiB runtime qualification pending
-(2027-01-01).** Keep the existing Nix/static AArch64 build. No
+**Status: complete for available build and device evidence (2027-01-01);
+16 KiB Android runtime qualification remains explicitly untested.** Keep the existing Nix/static AArch64 build. No
 change to compiler/linker flags, bundled versions, installer or runtime
 state is currently necessary.
 
@@ -43,7 +42,7 @@ binaries have two load segments each, with p_align = 0x10000 and valid
 offset/address congruence. The exact archive and binary hashes are
 recorded in [the build infrastructure audit](build-infrastructure-audit.md).
 The 16 validator fixture tests and 14 reproducibility fixture tests pass
-locally. Native CI run [53185896731](https://github.com/username227/tailscaled-android/actions/runs/53185896731) for `f18bdb2` is in progress and must verify the shipping output.
+locally. Native ARM64 CI passed for `f18bdb2` ([run 53185896731](https://github.com/username227/tailscaled-android/actions/runs/53185896731)) and the follow-up documentation commit `94b7032` ([run 53186827187](https://github.com/username227/tailscaled-android/actions/runs/53186827187)). The static gate, packaged version checks and reproducibility gate passed; neither runner is an Android 16 KiB runtime test.
 
 Project patches and module scripts were inspected for literal 4096,
 PAGE_SIZE, getpagesize, sysconf and mmap references; no matching

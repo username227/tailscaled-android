@@ -17,8 +17,10 @@ before publishing an **experimental CI artifact**, not a release:
   symlinks, shared-library dependencies and missing binaries are refused.
   The validator itself has positive and negative metadata fixtures.
 - On the native ARM64 CI runner, run only the packaged daemon, CLI, iptables,
-  ip6tables and rsync **version queries**. No real daemon or firewall changes
-  on the runner.
+  ip6tables and rsync version queries, plus the checkpoint 2.5
+  [utility capability and local rsync transfer checks](networking-utilities.md).
+  No real daemon or firewall changes on the runner; transfer fixtures are
+  temporary local files, with no SSH or remote peers.
 - Run the packaged shell hooks in a disposable privileged chroot with a
   pinned static BusyBox and a realistic root/system-owned Android directory
   layout. The fixture supplies Magisk's `set_perm` and `abort` functions and

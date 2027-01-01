@@ -97,12 +97,91 @@ def verify_archive(archive, source, destination):
     return version
 
 
+# These are the match/target options used by the patched legacy firewall
+# backend. Help-only invocations neither create nor list firewall rules.
+XTABLES_FEATURES = (
+    ("-m", "mark", ("--mark",)),
+    ("-m", "connmark", ("--mark",)),
+    ("-m", "conntrack", ("--ctstate",)),
+    ("-j", "MARK", ("--set-xmark",)),
+    ("-j", "CONNMARK", ("--save-mark", "--restore-mark", "--ctmask", "--nfmask")),
+    ("-j", "MASQUERADE", ("--to-ports",)),
+)
+
+
+def check_utility_features(query):
+    for alias in ("iptables", "ip6tables"):
+        for kind, extension, options in XTABLES_FEATURES:
+            output = query(alias, [kind, extension, "--help"])
+            for option in options:
+                require(option in output, f"{alias}: missing {extension} option {option}")
+        print(f"{alias}: required legacy match/target help verified")
+
+    output = query("rsync", ["--version"])
+    require("Capabilities:" in output and "Optimizations:" in output,
+            "rsync: missing capability report")
+    capabilities = output.split("Capabilities:", 1)[1].split("Optimizations:", 1)[0]
+    capabilities = {item.strip() for item in capabilities.split(",")}
+    for capability in ("64-bit files", "symlinks", "hardlinks", "IPv6", "xattrs", "ACLs", "iconv", "no IDN"):
+        require(capability in capabilities, f"rsync: missing expected capability {capability}")
+    require("openssl-crypto" in output and "no openssl-crypto" not in output,
+            "rsync: missing OpenSSL crypto")
+    for heading, end, features in (
+        ("Checksum list:", "Compress list:", ("xxh128", "md5")),
+        ("Compress list:", "Daemon auth list:", ("zstd", "lz4", "zlib")),
+    ):
+        require(heading in output and end in output, f"rsync: missing {heading}")
+        section = output.split(heading, 1)[1].split(end, 1)[0].split()
+        for feature in features:
+            require(feature in section, f"rsync: missing {feature} in {heading}")
+    print("rsync: required capabilities, checksums and compressors verified")
+
+
+def smoke_rsync_transfer(directory, query):
+    # Local fixture only: no SSH, real user files, remote peers or root.
+    # Exercise the actual binary (including checksum selection), not a mock.
+    src, dst = directory / "src", directory / "dst"
+    src.mkdir()
+    dst.mkdir()
+    payload = src / "payload"
+    original = b"static rsync fixture\n" * 4096
+    payload.write_bytes(original)
+    payload.chmod(0o640)
+    timestamp = 1700000000
+    os.utime(payload, (timestamp, timestamp))
+    (src / "link").symlink_to("payload")
+
+    def transfer(checksum, compressor, expected):
+        query("rsync", ["-rltpz", "--checksum", "--no-whole-file",
+                       f"--checksum-choice={checksum}", f"--compress-choice={compressor}",
+                       str(src) + "/", str(dst) + "/"])
+        copied = dst / "payload"
+        require(copied.read_bytes() == expected, "rsync: transfer content differs")
+        require(stat.S_IMODE(copied.stat().st_mode) == 0o640, "rsync: file mode differs")
+        require(int(copied.stat().st_mtime) == timestamp, "rsync: timestamp differs")
+        require((dst / "link").is_symlink() and os.readlink(dst / "link") == "payload",
+                "rsync: symlink differs")
+
+    transfer("md5", "zstd", original)
+    # Same size and mtime: checksum-driven comparison must detect the change.
+    updated = b"X" + original[1:]
+    payload.write_bytes(updated)
+    os.utime(payload, (timestamp, timestamp))
+    transfer("xxh128", "lz4", updated)
+    print("rsync: local checksum-selected initial/incremental transfer verified")
+
+
 def smoke_versions(directory, version):
-    # Version queries only; never start a daemon or touch host network state.
+    # Version/help and local transfer only; never start a daemon or alter host firewall rules.
     bin_dir = directory / BIN
     for name, target in (("tailscale", "tailscaled"), ("iptables", "xtables-legacy-multi"),
                          ("ip6tables", "xtables-legacy-multi")):
         (bin_dir / name).symlink_to(target)
+    def query(name, args):
+        return subprocess.run([str(bin_dir / name), *args], text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              check=True, timeout=15, env={"PATH": os.defpath, "LC_ALL": "C"}).stdout
+
     for name, args, expected in (
         ("tailscaled", ["--version"], version),
         ("tailscale", ["version"], version),
@@ -110,11 +189,14 @@ def smoke_versions(directory, version):
         ("ip6tables", ["--version"], "(legacy)"),
         ("rsync", ["--version"], "rsync"),
     ):
-        result = subprocess.run([str(bin_dir / name), *args], text=True,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                check=True, timeout=15, env={"PATH": os.defpath, "LC_ALL": "C"})
-        require(expected in result.stdout, f"{name}: unexpected version output: {result.stdout}")
-        print(f"{name}: {result.stdout.splitlines()[0]}")
+        output = query(name, args)
+        require(expected in output, f"{name}: unexpected version output: {output}")
+        print(f"{name}: {output.splitlines()[0]}")
+    require(b"/system/etc/xtables.lock\x00" in (bin_dir / "xtables-legacy-multi").read_bytes(),
+            "xtables: compiled Android shared lock path absent")
+    check_utility_features(query)
+    with tempfile.TemporaryDirectory(prefix="rsync-smoke-", dir=directory) as tmp:
+        smoke_rsync_transfer(Path(tmp), query)
 
 
 def main():

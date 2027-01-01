@@ -79,10 +79,14 @@ disables IDN support, so libidn2 is not assumed to be linked.
 | popt 1.19 | MIT; [upstream notice](LICENSES/popt-COPYING.txt). |
 | LZ4 1.10.0, xxHash 0.8.4 | BSD-2-Clause libraries; CLI code can have separate GPL terms. [LZ4 library license](LICENSES/LZ4-lib-LICENSE.txt), [xxHash library license](LICENSES/xxHash-LICENSE.txt). |
 | Zstandard 1.5.7 | BSD-3-Clause or GPL-2.0-only; pinned recipe selects BSD, [upstream BSD license](LICENSES/Zstandard-LICENSE.txt). |
-| zlib 1.4 | Zlib license, as recorded by pinned recipe; determine actual linkage and retain the source distribution's notice. |
-| OpenSSL (pinned recipes 3.5.9 and 4.1.0) | Apache-2.0; determine selected version and collect its upstream LICENSE/NOTICE. |
+| zlib 1.4 | Zlib license; [upstream v1.4 notice](LICENSES/zlib-1.4-LICENSE.txt). The artifact advertises zlib compression and contains the 1.4 version string; exact link provenance remains to be collected. |
+| OpenSSL (pinned recipes 3.5.9 and 4.1.0) | Apache-2.0; the shipped rsync reports OpenSSL crypto and contains a 3.5.9-specific static musl provider directory string. [OpenSSL 3.5.9 license](LICENSES/OpenSSL-3.5.9-LICENSE.txt). Collect the remaining applicable copyright/NOTICE evidence and exact link provenance. |
 | GNU libiconv 1.19, libidn2 2.3.8 | Pinned recipes declare LGPL-2.0-or-later for libiconv and LGPL-3.0-or-later / GPL-2.0-or-later / GPL-3.0-or-later for libidn2; actual per-file terms and use need confirmation. [LGPL v2](LICENSES/LGPL-2.0.txt), [LGPL v3](LICENSES/LGPL-3.0.txt). |
 | ACL support (`acl`) and other compiler/runtime dependencies | Possible conditional or transitive inputs; exact versions, licenses and static linkage still need verification. |
+
+See [checkpoint 2.5](docs/networking-utilities.md) for shipped-utility evidence,
+including the distinction between advertised features, embedded version
+strings and a complete static linker inventory.
 
 ## Distribution compliance (open release requirement)
 
