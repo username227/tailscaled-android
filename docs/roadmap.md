@@ -7,7 +7,7 @@ This amendment supplements the existing checkpoint sequence; it does not
 renumber or mark any of the remaining functionality and qualification work
 complete.
 
-## Current baseline (checkpoint 1.25, in progress)
+## Current baseline (checkpoint 1.25, complete)
 
 On a Moto g84 5G running LineageOS 24 / Android 17 and Magisk 31.0 with
 SELinux enforcing, the patched 1.104.7 build starts after reboot and has
@@ -20,8 +20,8 @@ SSH root access and a Nemo SFTP transfer of approximately 340 MB at
 speeds from previous rooted Android modules, but does not demonstrate
 long-term performance consistency or general device compatibility.
 The local CLI still displays Linux for the local node; Android-wide
-MagicDNS remains disabled pending its lifecycle review. Complete the
-remaining device qualification and existing roadmap requirements.
+MagicDNS remains disabled pending its lifecycle review. These and the
+remaining roadmap requirements are outside this device qualification.
 
 On January 1, 2027, bidirectional IPv4 and IPv6, public connectivity,
 DNS, direct peer connections, live DERP traffic and Wi-Fi/cellular
@@ -42,8 +42,22 @@ and restored on restart, and IPv6 traffic resumed. The restart exposed a
 benign legacy ip6tables diagnostic when an already-removed jump target
 returned exit status 2. Cleanup now requires both this exact target error
 and a separate read-only confirmation that the owned chain is absent;
-other errors remain visible. Keep checkpoint 1.25 open until the final
-rebuilt artifact passes this last restart check.
+other errors remain visible.
+
+**Final qualification (2027-01-01): PASS.** The build from commit
+`03561ec140795e769b26dedb7dac5ab080709955` passed the configured CI suite
+([run 53148909105](https://github.com/username227/tailscaled-android/actions/runs/53148909105))
+and its Magisk ZIP was installed via USB ADB. The active binary SHA-256
+matched the artifact (`0a7b5b30659770a9bf5fb2d7610d747c129f2864465f19e068681153bc851d56`).
+On reboot the original node addresses and protected state were retained;
+SELinux remained enforcing and non-root LocalAPI access was denied.
+Graceful SIGTERM removed the tunnel and both IPv4/IPv6 INPUT and FORWARD
+Tailscale chains. Starting the service again restored both families' hooks
+and IPv6 routing without the previous missing-target cleanup diagnostic.
+Bidirectional IPv4 and IPv6 ICMP succeeded with zero packet loss in the
+short verification samples, and a direct peer connection was confirmed.
+Checkpoint 1.25 is complete for this device and tested configuration;
+this does not establish compatibility with other devices or long-term stability.
 
 ## Release architecture (planned)
 
