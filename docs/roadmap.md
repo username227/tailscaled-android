@@ -42,7 +42,11 @@ remaining device qualification and existing roadmap requirements.
 - Keep both release streams in this repository, with distinct tags,
   assets, metadata and compatibility checks. A module may bundle a newer
   runtime when it is itself released, but ordinary users should not need
-  to reinstall or reboot for a routine binary upgrade.
+  to reinstall or reboot for a routine binary upgrade. Build a fresh full
+  installation ZIP containing the latest validated runtime for new users,
+  without incrementing the module version/versionCode or triggering Magisk
+  update notifications for binary-only changes. Keep published artifacts
+  immutable by using distinct runtime-versioned installer assets.
 - Keep the runtime outside the mounted Magisk system overlay in a
   root-owned, privately controlled location, separate from persistent node
   state, with stable module-provided entry points and a transactional
@@ -98,8 +102,13 @@ roadmap.
   policy and safe release withdrawal before enabling automatic publication.
   The independent Magisk update manifest is changed only for module releases.
 
-### C. Termux-accessible runtime updater
+### C. Magisk Action and optional Termux runtime updater
 
+- Provide a module-owned `action.sh` as the primary user-facing binary update
+  entry point in Magisk. It invokes the same secure updater as the optional
+  command-line interface, displays progress, installed/latest versions,
+  no-update status, success or failure and rollback results. No Termux
+  installation or reboot is required for ordinary binary updates.
 - Supply a module-owned root entry point (proposed command:
   `su -c tailscale-update`) for checking installed/latest versions,
   downloading and applying a compatible runtime. The user invokes the
@@ -148,6 +157,9 @@ roadmap.
   Test independent module updates, retained runtime selection, reinstall
   and uninstall/rollback behavior. Document limitations on supported
   devices and architectures.
+- Test the actual Magisk Action button on enforcing Android, including
+  successful update, no update available, verification failure, interrupted
+  execution and rollback. Verify parity with the optional Termux entry point.
 - Document ordinary installation, runtime version checking/updating,
   separate module updates, safe local recovery, logs, security policy
   and release channels. Enable automatic publication only once the
