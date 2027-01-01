@@ -1,15 +1,36 @@
 #!/system/bin/sh
-# Require trusted ancestors before touching persistent state.
-prepare_state() {
+# Android init owns /data as system:system (1000:1000), normally mode 0771.
+# Trust this specific Android ancestor, not arbitrary non-root directories.
+# /data/adb and all Tailscale-owned directories retain the stricter root policy.
+prepare_state() (
     [ "$(id -u)" = 0 ] || return 1
     state_parent=${1:-/data/adb}
     state_dir="$state_parent/tailscale"
-    for ancestor in "$(dirname "$state_parent")" "$state_parent"; do
-        [ -d "$ancestor" ] && [ ! -L "$ancestor" ] || return 1
-        [ "$(stat -c %u "$ancestor")" = 0 ] || return 1
-        mode=$(stat -c %a "$ancestor") || return 1
-        [ "$((0$mode & 022))" = 0 ] || return 1
-    done
+    data_parent=$(dirname "$state_parent") || return 1
+
+    [ -d "$data_parent" ] && [ ! -L "$data_parent" ] || return 1
+    owner=$(stat -c %u:%g "$data_parent") || return 1
+    mode=$(stat -c %a "$data_parent") || return 1
+    case "$owner" in
+        0:*)
+            [ "$((0$mode & 022))" = 0 ] || return 1
+            ;;
+        1000:1000)
+            # Allow Android's 0771 or a more restrictive mode with owner
+            # rwx. In particular, no world write, world read or special bits.
+            [ "$((0$mode & ~0771))" = 0 ] || return 1
+            [ "$((0$mode & 0700))" = "$((0700))" ] || return 1
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+
+    [ -d "$state_parent" ] && [ ! -L "$state_parent" ] || return 1
+    [ "$(stat -c %u "$state_parent")" = 0 ] || return 1
+    mode=$(stat -c %a "$state_parent") || return 1
+    [ "$((0$mode & 022))" = 0 ] || return 1
+
     for dir in "$state_dir" "$state_dir/home" "$state_dir/tmp"; do
         [ ! -L "$dir" ] || return 1
         if [ ! -e "$dir" ]; then
@@ -27,6 +48,9 @@ prepare_state() {
         [ -f "$state_file" ] || return 1
         [ "$(stat -c %u "$state_file")" = 0 ] || return 1
         [ "$(stat -c %h "$state_file")" = 1 ] || return 1
+        mode=$(stat -c %a "$state_file") || return 1
+        # Do not trust contents that a non-root account could have modified.
+        [ "$((0$mode & 022))" = 0 ] || return 1
         chmod 0600 "$state_file" || return 1
     fi
     state_socket="$state_dir/tailscaled.sock"
@@ -35,4 +59,4 @@ prepare_state() {
         [ -S "$state_socket" ] || return 1
         [ "$(stat -c %u "$state_socket")" = 0 ] || return 1
     fi
-}
+)

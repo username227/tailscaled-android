@@ -1,0 +1,362 @@
+diff --git a/util/linuxfw/nftables_runner.go b/util/linuxfw/nftables_runner.go
+--- a/util/linuxfw/nftables_runner.go
++++ b/util/linuxfw/nftables_runner.go
+@@ -633,10 +633,13 @@
+ // either the TS_DEBUG_FIREWALL_MODE environment variable, or the prefHint
+ // parameter, is set to one of "nftables" or "auto".
+ func New(logf logger.Logf, prefHint string) (NetfilterRunner, error) {
+-	if magiskIPTablesOnly {
+-		return newIPTablesRunner(logf)
+-	}
+-	mode := detectFirewallMode(logf, prefHint)
++	// Use the normal iptables branch, including its explicit nil-interface
++	// error handling. Returning a nil *iptablesRunner directly as an
++	// interface would make the failed runner appear non-nil.
++	mode := FirewallModeIPTables
++	if !magiskIPTablesOnly {
++		mode = detectFirewallMode(logf, prefHint)
++	}
+ 	switch mode {
+ 	case FirewallModeIPTables:
+ 		// Note that we don't simply return an newIPTablesRunner here because it
+diff --git a/util/linuxfw/magisk_init_test.go b/util/linuxfw/magisk_init_test.go
+new file mode 100644
+--- /dev/null
++++ b/util/linuxfw/magisk_init_test.go
+@@ -0,0 +1,33 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++package linuxfw
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++
++	"tailscale.com/types/logger"
++)
++
++// Exercise the actual public constructor without touching the host firewall.
++// A missing executable or an unexecutable file must never be returned as a
++// typed-nil NetfilterRunner, regardless of the requested backend.
++func TestMagiskFirewallConstructorFailure(t *testing.T) {
++	dir := t.TempDir()
++	t.Setenv("PATH", dir)
++	for _, broken := range []bool{false, true} {
++		if broken {
++			if err := os.WriteFile(filepath.Join(dir, "iptables"), []byte("not an executable"), 0755); err != nil {
++				t.Fatal(err)
++			}
++		}
++		for _, hint := range []string{"", "iptables", "auto", "nftables"} {
++			r, err := New(logger.Discard, hint)
++			if err == nil || r != nil {
++				t.Fatalf("broken=%v hint=%q: New returned runner=%#v, err=%v; want nil runner and error", broken, hint, r, err)
++			}
++		}
++	}
++}
+diff --git a/wgengine/router/osrouter/router_linux.go b/wgengine/router/osrouter/router_linux.go
+--- a/wgengine/router/osrouter/router_linux.go
++++ b/wgengine/router/osrouter/router_linux.go
+@@ -100,6 +100,8 @@
+ 
+ 	cmd commandRunner
+ 	nfr linuxfw.NetfilterRunner
++	// Per-router constructor seam; production uses linuxfw.New.
++	newNetfilterRunner func(logger.Logf, string) (linuxfw.NetfilterRunner, error)
+ 
+ 	mu                sync.Mutex
+ 	addrs             map[netip.Prefix]bool
+@@ -111,7 +113,6 @@
+ 	connmarkEnabled   bool // whether connmark rules are currently enabled
+ 	connmarkDirty     bool // an incomplete add or delete needs reconciliation
+ 	netfilterMode     preftype.NetfilterMode
+-	netfilterKind     string
+ 	cgnatMode         linuxfw.CGNATMode
+ 	magicsockPortV4   uint16
+ 	magicsockPortV6   uint16
+@@ -384,17 +385,23 @@
+ 	}
+ 	r.eventClient.Close()
+ 
+-	// Clean up connmark rules
+-	if err := r.nfr.DelConnmarkSaveRule(); err != nil {
+-		r.logf("warning: failed to delete connmark rules: %v", err)
++	// Close can be called after Up failed to construct a runner.
++	if r.nfr != nil {
++		if err := r.nfr.DelConnmarkSaveRule(); err != nil {
++			r.logf("warning: failed to delete connmark rules: %v", err)
++		}
+ 	}
+ 
+ 	// Even if bringing the interface down fails, try to remove policy rules.
+ 	if err := errors.Join(r.downInterface(), r.delIPRules()); err != nil {
+ 		return err
+ 	}
+-	if err := r.setNetfilterModeLocked(netfilterOff); err != nil {
+-		return err
++	// Do not try to construct a new runner during shutdown if none was
++	// ever created.
++	if r.nfr != nil {
++		if err := r.setNetfilterModeLocked(netfilterOff); err != nil {
++			return err
++		}
+ 	}
+ 	if err := r.delRoutes(); err != nil {
+ 		return err
+@@ -407,18 +414,25 @@
+ 	return nil
+ }
+ 
+-// setupNetfilterLocked initializes the NetfilterRunner in r.nfr. It expects r.nfr
+-// to be nil, or the current netfilter to be set to netfilterOff.
+-// kind should be either a linuxfw.FirewallMode, or the empty string for auto.
++// setupNetfilterLocked constructs a runner only when one is not present.
++// The Magisk build has a single backend (legacy iptables), irrespective of
++// preference hints. Publish the runner only after successful construction.
+ func (r *linuxRouter) setupNetfilterLocked(kind string) error {
+-	r.netfilterKind = kind
+-
+-	var err error
+-	r.nfr, err = linuxfw.New(r.logf, r.netfilterKind)
++	if r.nfr != nil {
++		return nil
++	}
++	newRunner := r.newNetfilterRunner
++	if newRunner == nil {
++		newRunner = linuxfw.New
++	}
++	nfr, err := newRunner(r.logf, kind)
+ 	if err != nil {
+ 		return fmt.Errorf("could not create new netfilter: %w", err)
+ 	}
+-
++	if nfr == nil {
++		return errors.New("could not create new netfilter: nil runner")
++	}
++	r.nfr = nfr
+ 	return nil
+ }
+ 
+@@ -437,18 +451,20 @@
+ 		cfg = &shutdownConfig
+ 	}
+ 
+-	if cfg.NetfilterKind != r.netfilterKind {
+-		if err := r.setNetfilterModeLocked(netfilterOff); err != nil {
+-			err = fmt.Errorf("could not disable existing netfilter: %w", err)
+-			errs = append(errs, err)
+-		} else {
+-			r.nfr = nil
+-			if err := r.setupNetfilterLocked(cfg.NetfilterKind); err != nil {
+-				errs = append(errs, err)
+-			}
+-		}
+-	}
+-
++	// Unlike a generic Linux build, Magisk cannot switch firewall backends.
++	// Do not discard a working runner when an irrelevant preference changes.
++	// A constructor failure must abort before any new policy, address or
++	// route is installed, even when the requested netfilter mode is off.
++	if r.nfr == nil {
++		if shuttingDown {
++			// No runner has ever been installed; do not probe the firewall
++			// again merely to process a shutdown configuration.
++			return nil
++		}
++		if err := r.setupNetfilterLocked(cfg.NetfilterKind); err != nil {
++			return err
++		}
++	}
+ 	if err := r.setNetfilterModeLocked(cfg.NetfilterMode); err != nil {
+ 		errs = append(errs, err)
+ 	}
+@@ -686,8 +702,12 @@
+ func (r *linuxRouter) updateMagicsockPort(port uint16, network string) error {
+ 	r.mu.Lock()
+ 	defer r.mu.Unlock()
++	// A queued port event must not initialize a firewall after Close.
++	if r.closed.Load() {
++		return nil
++	}
+ 	if r.nfr == nil {
+-		if err := r.setupNetfilterLocked(r.netfilterKind); err != nil {
++		if err := r.setupNetfilterLocked(""); err != nil {
+ 			return fmt.Errorf("could not setup netfilter: %w", err)
+ 		}
+ 	}
+@@ -746,7 +766,7 @@
+ 	}
+ 
+ 	if r.nfr == nil {
+-		if err := r.setupNetfilterLocked(r.netfilterKind); err != nil {
++		if err := r.setupNetfilterLocked(""); err != nil {
+ 			return err
+ 		}
+ 	}
+@@ -908,9 +928,9 @@
+ 	return r.nfr.HasIPV6() && r.nfr.HasIPV6Filter()
+ }
+ 
+-// getV6Available reports whether the router can manage IPv6. r.nfr can be nil if
+-// setupNetfilterLocked failed earlier in Set (which continues on error), so
+-// treat a nil runner as no IPv6 rather than dereferencing it.
++// getV6Available reports whether the router can manage IPv6. r.nfr is nil
++// before successful initialization, so treat a nil runner as no IPv6 rather
++// than dereferencing it.
+ //
+ // It requires both global IPv6 support (the netfilter runner) and IPv6 on the
+ // tun interface itself, which can differ: the kernel may refuse IPv6 on the tun
+diff --git a/wgengine/router/osrouter/router_linux_test.go b/wgengine/router/osrouter/router_linux_test.go
+--- a/wgengine/router/osrouter/router_linux_test.go
++++ b/wgengine/router/osrouter/router_linux_test.go
+@@ -1941,7 +1941,7 @@
+ }
+ 
+ // TestGetV6AvailableNilNFR verifies the v6-availability checks don't panic when
+-// r.nfr is nil, which happens if setupNetfilterLocked failed earlier in Set.
++// r.nfr is nil, which happens before successful firewall initialization.
+ // The orphan sweep reaches getV6Available via isDeletableAddr, so this
+ // must not deref a nil runner.
+ func TestGetV6AvailableNilNFR(t *testing.T) {
+diff --git a/wgengine/router/osrouter/magisk_firewall_init_test.go b/wgengine/router/osrouter/magisk_firewall_init_test.go
+new file mode 100644
+--- /dev/null
++++ b/wgengine/router/osrouter/magisk_firewall_init_test.go
+@@ -0,0 +1,134 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++package osrouter
++
++import (
++	"errors"
++	"testing"
++
++	"tailscale.com/health"
++	"tailscale.com/net/netmon"
++	"tailscale.com/types/logger"
++	"tailscale.com/util/eventbus"
++	"tailscale.com/util/linuxfw"
++)
++
++// Exercise failure and retry at the real router entry points without using
++// iptables, netlink mutations or sysctl writes on the CI host.
++func TestMagiskFirewallInitLifecycle(t *testing.T) {
++	for _, recover := range []bool{false, true} {
++		name := "shutdown-after-failure"
++		if recover {
++			name = "retry-after-failure"
++		}
++		t.Run(name, func(t *testing.T) {
++			bus := eventbus.New()
++			t.Cleanup(bus.Close)
++			mon, err := netmon.New(bus, logger.Discard)
++			if err != nil {
++				t.Fatal(err)
++			}
++			t.Cleanup(func() { mon.Close() })
++			mon.Start()
++			fake := NewFakeOS(t)
++			rr, err := newUserspaceRouterWithPolicyOps(logger.Discard, "tailscale0", mon, fake, health.NewTracker(bus), bus, fake.policy, fake.writeSysctl)
++			if err != nil {
++				t.Fatal(err)
++			}
++			r := rr.(*linuxRouter)
++			r.interfaceV6Usable = func() bool { return true }
++			t.Cleanup(func() {
++				if !r.closed.Load() {
++					if err := r.Close(); err != nil {
++						t.Error(err)
++					}
++				}
++			})
++
++			unavailable := errors.New("iptables unavailable")
++			calls := 0
++			fail := true
++			r.newNetfilterRunner = func(logger.Logf, string) (linuxfw.NetfilterRunner, error) {
++				calls++
++				if fail {
++					// Even a constructor that returned a runner alongside
++					// an error must not publish that runner.
++					return fake.nfr, unavailable
++				}
++				return fake.nfr, nil
++			}
++			cfg := &Config{
++				LocalAddrs:    mustCIDRs("100.64.0.1/32"),
++				LocalRoutes:   mustCIDRs("192.168.0.0/16"),
++				Routes:        mustCIDRs("100.64.0.0/10"),
++				NetfilterMode: netfilterOn,
++				NetfilterKind: "nftables",
++			}
++			checkFailure := func(op string, err error) {
++				t.Helper()
++				if !errors.Is(err, unavailable) {
++					t.Fatalf("%s: got %v; want constructor error", op, err)
++				}
++				if r.nfr != nil || r.netfilterMode != netfilterOff ||
++					fake.up || len(fake.ips) != 0 || len(fake.routes) != 0 || fake.policy.changes != 0 {
++					t.Fatalf("%s: constructor failure published a runner or changed network state", op)
++				}
++			}
++			checkFailure("Up", r.Up())
++			checkFailure("Set", r.Set(cfg))
++			cfg.NetfilterMode = netfilterOff
++			checkFailure("Set off", r.Set(cfg))
++			checkFailure("port update", r.updateMagicsockPort(41641, "udp4"))
++			if r.getV6Available() || r.getV6FilteringAvailable() {
++				t.Fatal("IPv6 reported available after constructor failure")
++			}
++			before := calls
++			if err := r.Set(nil); err != nil || calls != before {
++				t.Fatalf("Set(nil) retried construction or failed: calls=%d, err=%v", calls, err)
++			}
++
++			if recover {
++				fail = false
++				if err := r.Up(); err != nil {
++					t.Fatalf("Up retry: %v", err)
++				}
++				if calls != before+1 || r.nfr != fake.nfr || !fake.up {
++					t.Fatal("successful retry did not establish the runner and bring up the interface")
++				}
++				cfg.NetfilterMode = netfilterOn
++				if err := r.Set(cfg); err != nil {
++					t.Fatalf("Set retry: %v", err)
++				}
++				if r.netfilterMode != netfilterOn || len(fake.ips) == 0 || len(fake.routes) == 0 {
++					t.Fatal("successful retry did not configure the router")
++				}
++				cfg.NetfilterKind = "iptables"
++				if err := r.Set(cfg); err != nil {
++					t.Fatalf("Set changed hint: %v", err)
++				}
++				if calls != before+1 || r.nfr != fake.nfr {
++					t.Fatal("fixed Magisk backend was reconstructed on a preference change")
++				}
++			}
++
++			before = calls
++			if err := r.Close(); err != nil {
++				t.Fatalf("Close: %v", err)
++			}
++			if calls != before || fake.up {
++				t.Fatal("Close reconstructed a runner or failed to bring down the interface")
++			}
++			if err := r.updateMagicsockPort(41641, "udp4"); err != nil || calls != before {
++				t.Fatalf("port event after Close attempted initialization: calls=%d, err=%v", calls, err)
++			}
++			for _, entries := range fake.policy.entries {
++				for _, entry := range entries {
++					if entry.exact {
++						t.Fatal("owned policy rule survived Close")
++					}
++				}
++			}
++		})
++	}
++}

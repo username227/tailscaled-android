@@ -23,6 +23,7 @@
           ./patches/0010-magisk-android-dns-proxy.patch
           ./patches/0011-iptables-only-locking.patch
           ./patches/0012-root-only-localapi.patch
+          ./patches/0013-firewall-initialization-safety.patch
         ];
         patchFlags = [ "-p1" "--fuzz=0" ];
         # Apply only to the main build's copied vendor tree, preserving vendorHash.
@@ -43,7 +44,9 @@
           go test -count=1 -run '^TestMagiskNetlink' github.com/tailscale/netlink/nl
           go test -count=1 -run '^TestMagiskAndroid' ./util/osuser ./ssh/tailssh
           go test -count=1 -run '^(TestAddAndDelConnmarkSaveRule|TestMagiskFirewallMarks|TestMagiskRejectNFTables|TestMagiskNFTablesCleanupDisabled)$' ./util/linuxfw
+          go test -count=1 -v -run '^TestMagiskFirewallConstructorFailure$' ./util/linuxfw
           go test -count=1 -run '^TestMagiskPolicy' ./wgengine/router/osrouter
+          go test -count=1 -v -run '^TestMagiskFirewallInitLifecycle$' ./wgengine/router/osrouter
           go test -count=1 -run '^TestMagiskPaths$' ./paths
           go test -count=1 ./util/osuser
           go test -count=1 -run '^(TestMatchRule|TestEvalSSHPolicy|TestAcceptEnvPair|TestPathFromPAMEnvLine|TestExpandDefaultPathTmpl|TestIsRootUser|TestMergeForwardedEnv|TestForwardedEnvSecretNotOnArgv|TestIncubatorEnvServerOnly|TestForwardedEnvFileRoundTrip|TestParseIncubatorArgsEnvFD|TestLoadForwardedEnvLegacyEncodedEnv|TestLoadForwardedEnvSanitizesPairs|TestRootExecEnvExcludesClientEnv|TestDirectExecRootFallbackRefused)$' ./ssh/tailssh
