@@ -33,7 +33,7 @@ recovery, full route-table ownership, IPv6 capability probing, verification
 of all firewall cleanup results and conntrack state remain checkpoint 1.22
 and device qualification. SIGKILL leaves kernel state until subsequent
 exclusive cleanup or reboot. No new DNS interception is installed at all
-until checkpoint 1.21.
+through checkpoint 1.21; see [Android DNS](android-dns.md).
 
 ## Migration and uninstallation
 

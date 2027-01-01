@@ -11,8 +11,6 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - name: Verify Android certificate-store selection
-        run: sh tests/ca-store.sh module/prepare-ca.sh
       - name: Verify protected state filesystem
         run: sudo sh tests/state-filesystem.sh module/prepare-state.sh
       - name: Check module shell syntax and SELinux policy invariants

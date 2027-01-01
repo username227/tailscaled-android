@@ -28,6 +28,5 @@ addresses, links and routes.
 The mandatory Nix check phase runs the vendored TestMagiskNetlink regressions
 using simulated kernel responses. Live Android behavior, actual kernel
 permission/SELinux policy, shared-socket recovery and routing-table ownership
-are still subject to device qualification. The shell certificate-store test
-is also explicitly run in the GitHub workflow: previous daemon-only builds
-did not exercise the module derivation's check phase.
+are still subject to device qualification. As of checkpoint 1.21 the certificate-store regression tests run directly
+in the daemon derivation alongside the other Go package checks.

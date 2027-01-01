@@ -25,6 +25,7 @@
           ./patches/0012-root-only-localapi.patch
           ./patches/0013-firewall-initialization-safety.patch
           ./patches/0014-magisk-daemon-lifecycle.patch
+          ./patches/0015-reuse-upstream-android-dns-and-ca.patch
         ];
         patchFlags = [ "-p1" "--fuzz=0" ];
         # Apply only to the main build's copied vendor tree, preserving vendorHash.
@@ -82,7 +83,9 @@
           go test -count=1 -timeout=5m -run '^(TestSSHAuthFlow|TestSSHRecordingCancelsSessionsOnUploadFailure|TestMultipleRecorders|TestSSHRecordingNonInteractive|TestSSHSFTPRecording)$' ./ssh/tailssh
           go test -count=1 -run '^(TestMagiskSocketMark|TestMagiskNetworkSocketControl|TestSocketMarkWorks)$' ./net/netns
           go test -count=1 -run '^(TestMagiskPolicyRouteRequest|TestMagiskPolicyRouteResult|TestMagiskPolicyRouteChange|TestMagiskPolicyRuleNotifications|TestIgnoreDuplicateNEWADDR|TestGoogleCloudRunDefaultRouteInterface|TestExtremelyLongProcNetRoute|TestAwsAppRunnerDefaultRouteInterface)$' ./net/netmon
-          go test -count=1 -run '^TestMagiskDNS' ./net/androiddns ./net/dns
+          go test -count=1 -run '^TestMagiskDNS' ./net/androiddns ./net/dns ./net/dns/resolver
+          go test -count=1 -timeout=2m ./feature/androiddns
+          go test -count=1 -run '^TestMagiskCA' ./feature/androidbin
           go test -count=1 -run '^TestMagiskLocalAPI' ./ipn/ipnserver
           runHook postCheck
         '';
@@ -123,7 +126,8 @@
         doCheck = true;
         checkPhase = ''
           runHook preCheck
-          sh ${./tests/ca-store.sh} ./prepare-ca.sh
+          sh ${./tests/lifecycle-scripts.sh} .
+          sh ${./tests/selinux-policy.sh} .
           runHook postCheck
         '';
 
