@@ -59,6 +59,29 @@ short verification samples, and a direct peer connection was confirmed.
 Checkpoint 1.25 is complete for this device and tested configuration;
 this does not establish compatibility with other devices or long-term stability.
 
+## Phase 2 — build infrastructure (original numbered sequence)
+
+The original seven-phase roadmap remains controlling. Phase 1 was expanded
+through 1.25; the independent runtime amendment is incorporated into the
+remaining numbered checkpoints, not a parallel replacement roadmap.
+
+| Checkpoint | Original objective | Status |
+|---|---|---|
+| 2.1 | Audit existing Nix configuration and GitHub workflows | **Complete** — [audit](build-infrastructure-audit.md) |
+| 2.2 | Evaluate Nix versus conventional Go cross-compilation | Next |
+| 2.3 | Reproducible ARM64 builds | Pending |
+| 2.4 | Android and 16 KiB page-size compatibility | Pending |
+| 2.5 | Networking utilities | Pending |
+| 2.6 | GitHub Actions compilation and regression testing, including dedicated patch-applicability checks | Pending |
+| 2.7 | Latest stable Tailscale source and dependency pinning | Pending |
+| 2.8 | Versioned Magisk ZIPs and independent runtime packaging/compatibility metadata | Pending |
+
+Phase 2 acceptance: CI can produce a validated installable Magisk module
+from pinned upstream source without end-user compilation. Produce separate
+runtime payloads from the same validated inputs, with independent module
+and runtime revisions; live runtime selection and secure updating are
+subsequent module/release work, not prerequisites for the 2.1 audit.
+
 ## Release architecture (planned)
 
 - **Module release:** Independent, monotonic Magisk module version and
@@ -95,10 +118,36 @@ this does not establish compatibility with other devices or long-term stability.
 
 ## Development checkpoints to incorporate into the existing sequence
 
-Perform the release architecture and updater work after the core lifecycle
-and security prerequisites, before stable release. The checkpoints here
-are named rather than numbered to avoid conflicting with the existing
-roadmap.
+Perform the release architecture and updater work within the original
+numbered phases, after the relevant prerequisites and before stable
+release. A–D below are acceptance-criteria groupings, not additional
+execution checkpoints. Incorporate them without skipping original work:
+
+- **A (packaging and compatibility):** 2.3/2.5/2.8 establish the build and
+  artifact contract; Phase 3's module structure, secure installation,
+  migration, identity preservation, boot, supervision and stop/uninstall
+  (3.1–3.7) incorporate protected runtime storage and selection. 3.9 changes
+  synchronized versioning to independent compatible versions; 3.10 keeps
+  Magisk update metadata for module infrastructure releases only.
+- **B (automated upstream integration):** existing Phase 5 (5.1–5.9) covers
+  stable release detection, pinning, patch conflicts, regression checks,
+  notes/checksums, immutable publication, separate signed runtime manifest
+  and module metadata, failed-release refusal and rollback policy.
+- **C (Magisk Action/updater):** Phase 3 module infrastructure (secure install,
+  lifecycle, diagnostics, versioning and metadata) defines the trusted
+  local interface; Phase 5 adds authenticated release fetching, transactional
+  update/activation and rollback against the qualified release pipeline.
+  Termux remains optional, not a dependency.
+- **D (qualification/release gate):** Phase 6 still includes clean install,
+  migration, identity, reboot/network transitions, Magisk update (6.5),
+  rollback/disable/uninstall (6.6), resources/suspend, documentation and
+  first production release. Expand 6.5–6.6 to test binary-only Magisk Action
+  updates without reboot and failed-update recovery separately from module
+  updates. Phase 4 Android networking/DNS and Phase 7 companion app remain
+  unchanged by this amendment.
+
+The original Phase 3, 4, 5, 6 and 7 checkpoints remain in force; this mapping
+changes their relevant acceptance criteria only.
 
 ### A. Separate packaging and explicit compatibility contract
 
