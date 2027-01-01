@@ -34,7 +34,16 @@ explicit octal parsing and passed the protected-state fixtures under both
 shells on the device. The IPv6 probe now checks only the INPUT and FORWARD
 chains on Android. Source-level regression tests passed; the rebuilt
 runtime still needs real-device verification of both firewall families
-after graceful restart. Keep checkpoint 1.25 open until that is done.
+after graceful restart. The subsequent rebuilt runtime booted successfully,
+retained its original IPv4/IPv6 addresses, and passed bidirectional ICMP,
+direct peer connectivity, root-only LocalAPI, down/up and graceful daemon
+shutdown/restart checks. IPv6 INPUT and FORWARD hooks were removed on stop
+and restored on restart, and IPv6 traffic resumed. The restart exposed a
+benign legacy ip6tables diagnostic when an already-removed jump target
+returned exit status 2. Cleanup now requires both this exact target error
+and a separate read-only confirmation that the owned chain is absent;
+other errors remain visible. Keep checkpoint 1.25 open until the final
+rebuilt artifact passes this last restart check.
 
 ## Release architecture (planned)
 

@@ -1,0 +1,149 @@
+diff --git a/util/linuxfw/iptables_runner.go b/util/linuxfw/iptables_runner.go
+index 4f52404..295e03c 100644
+--- a/util/linuxfw/iptables_runner.go
++++ b/util/linuxfw/iptables_runner.go
+@@ -821,18 +821,36 @@ func (i *iptablesRunner) DelExternalCGNATRules(mode CGNATMode, tunname string) e
+ 	return nil
+ }
+ 
+-// delTSHook deletes hook in a chain that jumps to a ts-chain. If the hook does not
+-// exist, it's a no-op since the desired state is already achieved but we log the
+-// error because error code from the iptables module resists unwrapping.
++// delTSHook deletes a jump to a Tailscale-owned chain. A missing hook is
++// already the desired state, including a hook whose target no longer exists.
+ func delTSHook(ipt iptablesInterface, table, chain string, logf logger.Logf) error {
+ 	tsChain := tsChain(chain)
+ 	args := []string{"-j", tsChain}
+ 	if err := removeIPTRule(ipt, table, chain, args); err != nil {
+-		return fmt.Errorf("deleting %v in %s/%s: %v", args, table, chain, err)
++		// Bundled legacy ip6tables on Android reports an absent jump target
++		// as a parameter error (2), not the usual missing-rule status (1).
++		// Only accept it after an independent, read-only lookup confirms
++		// that this exact Tailscale-owned target chain is missing. Other
++		// parameter, permission, locking and listing errors remain errors.
++		if hasIPTExitStatus(err, 2) && strings.Contains(err.Error(), "Couldn't find target `"+tsChain+"'") {
++			_, lookupErr := ipt.List(table, tsChain)
++			if hasIPTExitStatus(lookupErr, 1) && strings.Contains(lookupErr.Error(), "No chain/target/match by that name.") {
++				return nil
++			}
++			if lookupErr != nil {
++				err = errors.Join(err, fmt.Errorf("confirming absence of %s/%s: %w", table, tsChain, lookupErr))
++			}
++		}
++		return fmt.Errorf("deleting %v in %s/%s: %w", args, table, chain, err)
+ 	}
+ 	return nil
+ }
+ 
++func hasIPTExitStatus(err error, status int) bool {
++	var e interface{ ExitStatus() int }
++	return errors.As(err, &e) && e.ExitStatus() == status
++}
++
+ // delChain flushes and deletes a chain. If the chain does not exist, it's a no-op
+ // since the desired state is already achieved. otherwise, it returns an error.
+ func delChain(ipt iptablesInterface, table, chain string) error {
+diff --git a/util/linuxfw/magisk_hook_cleanup_test.go b/util/linuxfw/magisk_hook_cleanup_test.go
+new file mode 100644
+index 0000000..0265a30
+--- /dev/null
++++ b/util/linuxfw/magisk_hook_cleanup_test.go
+@@ -0,0 +1,98 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build linux
++
++package linuxfw
++
++import (
++	"errors"
++	"fmt"
++	"testing"
++)
++
++type magiskHookExitError struct {
++	status int
++	msg    string
++}
++
++func (e *magiskHookExitError) Error() string   { return e.msg }
++func (e *magiskHookExitError) ExitStatus() int { return e.status }
++
++type magiskHookCleanupFake struct {
++	*fakeIPTables
++	checkErr, listErr error
++	lookups           []string
++}
++
++func (f *magiskHookCleanupFake) Exists(table, chain string, args ...string) (bool, error) {
++	return false, f.checkErr
++}
++
++func (f *magiskHookCleanupFake) List(table, chain string) ([]string, error) {
++	f.lookups = append(f.lookups, table+"/"+chain)
++	return nil, f.listErr
++}
++
++func TestMagiskMissingHookTarget(t *testing.T) {
++	missingTarget := &magiskHookExitError{2, "ip6tables v1.8.13 (legacy): Couldn't find target `ts-input'"}
++	missingChain := &magiskHookExitError{1, "ip6tables: No chain/target/match by that name."}
++	permission := &magiskHookExitError{3, "Permission denied"}
++	for _, tc := range []struct {
++		name                string
++		checkErr, listErr   error
++		wantErr, wantLookup bool
++	}{
++		{"confirmed missing target", missingTarget, missingChain, false, true},
++		{"wrapped missing target", fmt.Errorf("check: %w", missingTarget), missingChain, false, true},
++		{"target exists", missingTarget, nil, true, true},
++		{"lookup permission denied", missingTarget, permission, true, true},
++		{"lookup vendor match failure", missingTarget, &magiskHookExitError{1, "can't find library for match quota2"}, true, true},
++		{"lookup status mismatch", missingTarget, &magiskHookExitError{3, missingChain.msg}, true, true},
++		{"different target", &magiskHookExitError{2, "Couldn't find target `other-chain'"}, missingChain, true, false},
++		{"check status mismatch", &magiskHookExitError{3, missingTarget.msg}, missingChain, true, false},
++		{"untyped error", errors.New(missingTarget.msg), missingChain, true, false},
++		{"check permission denied", permission, missingChain, true, false},
++		{"check lock failure", &magiskHookExitError{4, "xtables lock unavailable"}, missingChain, true, false},
++		{"normal absent hook", nil, nil, false, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			f := &magiskHookCleanupFake{fakeIPTables: newFakeIPTables(), checkErr: tc.checkErr, listErr: tc.listErr}
++			err := delTSHook(f, "filter", "INPUT", t.Logf)
++			if (err != nil) != tc.wantErr {
++				t.Fatalf("cleanup error = %v, want error %v", err, tc.wantErr)
++			}
++			if tc.wantErr && !errors.Is(err, tc.checkErr) {
++				t.Fatalf("original error lost: %v", err)
++			}
++			if tc.wantLookup {
++				if len(f.lookups) != 1 || f.lookups[0] != "filter/ts-input" {
++					t.Fatalf("lookups = %v, want only filter/ts-input", f.lookups)
++				}
++			} else if len(f.lookups) != 0 {
++				t.Fatalf("unexpected lookups: %v", f.lookups)
++			}
++		})
++	}
++}
++
++func TestMagiskMissingForwardAndPostroutingHookTargets(t *testing.T) {
++	for _, tc := range []struct{ table, chain, target string }{
++		{"filter", "FORWARD", "ts-forward"},
++		{"nat", "POSTROUTING", "ts-postrouting"},
++	} {
++		t.Run(tc.target, func(t *testing.T) {
++			f := &magiskHookCleanupFake{
++				fakeIPTables: newFakeIPTables(),
++				checkErr:     &magiskHookExitError{2, "Couldn't find target `" + tc.target + "'"},
++				listErr:      &magiskHookExitError{1, "No chain/target/match by that name."},
++			}
++			if err := delTSHook(f, tc.table, tc.chain, t.Logf); err != nil {
++				t.Fatal(err)
++			}
++			if len(f.lookups) != 1 || f.lookups[0] != tc.table+"/"+tc.target {
++				t.Fatalf("unexpected lookups: %v", f.lookups)
++			}
++		})
++	}
++}
