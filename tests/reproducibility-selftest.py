@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
 import importlib.util
+import hashlib
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -10,6 +12,63 @@ from unittest.mock import patch
 spec = importlib.util.spec_from_file_location("repro", Path(__file__).with_name("reproducibility.py"))
 repro = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(repro)
+
+
+class DerivationEvidenceTest(unittest.TestCase):
+    def test_legacy_flat_graph(self):
+        graph = {
+            "/nix/store/source.drv": {"outputs": {"out": {
+                "path": "/nix/store/source", "hashAlgo": "r:sha256", "hash": "a" * 64}}},
+            "/nix/store/program.drv": {"outputs": {"out": {"path": "/nix/store/program"}}},
+        }
+        evidence = repro.derivation_evidence(graph)
+        self.assertIsNone(evidence["derivation_json_version"])
+        self.assertEqual(evidence["derivation_count"], 2)
+        self.assertEqual(evidence["fixed_output_derivations"],
+                         {"/nix/store/source.drv": {"out": "a" * 64}})
+
+    def test_version_four_graph_as_in_ci(self):
+        # Nix 2.35.6 uses a versioned envelope, bare store names and
+        # content-addressed outputs with method and SRI hash fields.
+        source = "a" * 32 + "-source.drv"
+        program = "b" * 32 + "-program.drv"
+        hash_value = "sha256-" + "A" * 43 + "="
+        graph = {"version": 4, "derivations": {
+            source: {"outputs": {"out": {"method": "nar", "hash": hash_value}}},
+            program: {"outputs": {"out": {"path": "c" * 32 + "-program"}}},
+        }}
+        evidence = repro.derivation_evidence(graph)
+        self.assertEqual(evidence["derivation_json_version"], 4)
+        self.assertEqual(evidence["derivation_count"], 2)
+        self.assertEqual(evidence["fixed_output_derivations"],
+                         {source: {"out": hash_value}})
+        canonical = json.dumps(graph, sort_keys=True, separators=(",", ":")).encode()
+        self.assertEqual(evidence["derivation_graph_sha256"],
+                         hashlib.sha256(canonical).hexdigest())
+
+    def test_reject_unknown_version(self):
+        for version in (5, "4", True, None):
+            with self.subTest(version=version):
+                with self.assertRaisesRegex(RuntimeError, "unsupported.*version"):
+                    repro.derivation_evidence({"version": version, "derivations": {}})
+
+    def test_reject_invalid_derivation_map(self):
+        for graph in ([], {}, {"version": 4, "derivations": []},
+                      {"version": 4, "derivations": {"source.drv": 42}}):
+            with self.subTest(graph=graph):
+                with self.assertRaises(RuntimeError):
+                    repro.derivation_evidence(graph)
+
+    def test_reject_invalid_outputs(self):
+        for outputs in (None, {}, {"out": 42}, {"out": {"hash": 42}},
+                        {"out": {"hash": ""}}):
+            with self.subTest(outputs=outputs):
+                with self.assertRaises(RuntimeError):
+                    repro.derivation_evidence({"source.drv": {"outputs": outputs}})
+
+    def test_reject_missing_fixed_output_evidence(self):
+        with self.assertRaisesRegex(RuntimeError, "expected fixed-output"):
+            repro.derivation_evidence({"program.drv": {"outputs": {"out": {"path": "program"}}}})
 
 
 class ReproTest(unittest.TestCase):

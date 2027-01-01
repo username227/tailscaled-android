@@ -18,7 +18,11 @@ new `tests/reproducibility.py` gate then:
 2. Resolves and roots the four actual shipping output paths (`tailscaled`,
    `iptables`, `rsync`, `default`, explicit `out` outputs). Records their
    store metadata and the canonical recursive derivation graph SHA-256 and
-   fixed-output input hashes (source/vendor/toolchain provenance). The
+   fixed-output input hashes (source/vendor/toolchain provenance). Both
+   legacy flat and version-4 (Nix 2.33+) derivation JSON are supported;
+   the report records the schema version and hashes the full original
+   graph, including its envelope when present. Malformed or unsupported
+   graphs and missing fixed-output evidence fail the gate. The
    locked Nixpkgs graph is authoritative; the existing audit documents its
    upstream source and vendor pins. A graph hash is not an output hash.
 3. Hashes the actual validated complete module archive and every packaged
@@ -66,7 +70,9 @@ are part of the comparison. Report the exact tested commit and result.
 `python3 tests/reproducibility-selftest.py` exercises two rounds on all
 four targets, failure propagation, unexpected store paths, byte mismatch
 between ZIP/member and derivation, changes to ZIP bytes alone, wrong or
-multiple archives and malformed Nix path responses. These are synthetic
+multiple archives, malformed Nix path responses, legacy and version-4
+derivation graph parsing, and rejection of missing or malformed provenance.
+These are synthetic
 fixtures, not actual Nix builder executions. Nix is not installed on the
 local Arch host; the native CI check is required for closure.
 

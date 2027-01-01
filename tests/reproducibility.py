@@ -64,6 +64,47 @@ def read_path(stdout):
     return Path(paths[0])
 
 
+def derivation_evidence(graph):
+    """Validate legacy and Nix 2.33+ version-4 derivation JSON."""
+    require(isinstance(graph, dict), "expected a Nix derivation JSON object")
+    version = None
+    if "version" in graph or "derivations" in graph:
+        version = graph.get("version")
+        require(type(version) is int and version == 4,
+                f"unsupported Nix derivation JSON version: {version!r}")
+        derivations = graph.get("derivations")
+    else:
+        derivations = graph
+    require(isinstance(derivations, dict) and derivations,
+            "expected a nonempty Nix derivation map")
+    fixed = {}
+    for path, drv in sorted(derivations.items()):
+        require(path.endswith(".drv") and isinstance(drv, dict),
+                f"invalid Nix derivation entry: {path!r}")
+        outputs = drv.get("outputs")
+        require(isinstance(outputs, dict) and outputs,
+                f"invalid Nix derivation outputs: {path}")
+        hashes = {}
+        for name, entry in outputs.items():
+            require(isinstance(entry, dict),
+                    f"invalid Nix derivation output: {path}!{name}")
+            if "hash" in entry:
+                value = entry["hash"]
+                require(isinstance(value, str) and value,
+                        f"invalid fixed-output hash: {path}!{name}")
+                hashes[name] = value
+        if hashes:
+            fixed[path] = hashes
+    require(fixed, "expected fixed-output input hashes in recursive derivation graph")
+    canonical = json.dumps(graph, sort_keys=True, separators=(",", ":")).encode()
+    return {
+        "derivation_json_version": version,
+        "derivation_graph_sha256": hashlib.sha256(canonical).hexdigest(),
+        "derivation_count": len(derivations),
+        "fixed_output_derivations": fixed,
+    }
+
+
 def snapshot(paths, archive):
     """Bind the ZIP and its three member bytes to the actual checked outputs."""
     require(archive.resolve().parent == paths["default"].resolve(),
@@ -167,15 +208,10 @@ def main():
                                            f"baseline-{target}")) for target in TARGETS}
             graph = json.loads(output("nix", "derivation", "show", "--recursive",
                                       "--no-update-lock-file", *map(installable, TARGETS)))
-            canonical = json.dumps(graph, sort_keys=True, separators=(",", ":")).encode()
             report.update(output_paths={k: str(v) for k, v in paths.items()},
-                          derivation_graph_sha256=hashlib.sha256(canonical).hexdigest(),
-                          derivation_count=len(graph),
-                          fixed_output_derivations={p: {name: entry.get("hash")
-                              for name, entry in drv.get("outputs", {}).items() if entry.get("hash")}
-                              for p, drv in sorted(graph.items())
-                              if any(e.get("hash") for e in drv.get("outputs", {}).values())},
+                          **derivation_evidence(graph),
                           output_info=json.loads(output("nix", "path-info", "--json", *map(str, paths.values()))))
+            save()
             check_rounds(paths, args.archive.resolve(), report, run, save)
             require(digest("flake.lock") == lock_before, "lock file changed during verification")
             require(not output("git", "status", "--porcelain", "--untracked-files=no"),
