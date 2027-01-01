@@ -1,7 +1,8 @@
 # Checkpoint 2.4 — Android 4 KiB and 16 KiB page-size compatibility
 
-**Status: static package gate implemented; native CI and device evidence
-pending (2027-01-01).** Keep the existing Nix/static AArch64 build. No
+**Status: static package gate implemented; installed Android 4 KiB
+smoke passed; native CI and 16 KiB runtime qualification pending
+(2027-01-01).** Keep the existing Nix/static AArch64 build. No
 change to compiler/linker flags, bundled versions, installer or runtime
 state is currently necessary.
 
@@ -42,7 +43,7 @@ binaries have two load segments each, with p_align = 0x10000 and valid
 offset/address congruence. The exact archive and binary hashes are
 recorded in [the build infrastructure audit](build-infrastructure-audit.md).
 The 16 validator fixture tests and 14 reproducibility fixture tests pass
-locally. A new native CI run must verify the shipping output.
+locally. Native CI run [53185896731](https://github.com/username227/tailscaled-android/actions/runs/53185896731) for `f18bdb2` is in progress and must verify the shipping output.
 
 Project patches and module scripts were inspected for literal 4096,
 PAGE_SIZE, getpagesize, sysconf and mmap references; no matching
@@ -56,6 +57,27 @@ qualification. Do not claim 16 KiB device runtime support based solely on
 ELF alignment or 4 KiB hardware.
 
 ## Read-only Android runtime evidence
+
+January 1, 2027: the smoke script was streamed over the existing root
+SSH connection to the Moto g84 5G, without transferring files, restarting
+services, or modifying the installed device. It exited successfully.
+
+| Check | Observed result |
+|---|---|
+| Kernel page size / architecture | 4096 bytes / aarch64 |
+| Android / SELinux | 17 / Enforcing |
+| `tailscaled --version` and `tailscale version` | 1.104.7 (Go 1.27.4) |
+| `iptables --version` and `ip6tables --version` | 1.8.13 (legacy) |
+| `rsync --version` | 3.5.2, protocol 33 |
+| Installed binary SHA-256 | All three exactly match the qualified `03561ec` artifact hashes in the build infrastructure audit |
+| Smoke outcome | PASS — version smoke on Android 4 KiB kernel |
+
+The exact qualified ZIP was also revalidated locally with the new gate:
+all three binaries have two PT_LOAD segments and minimum alignment
+0x10000. The 16 package validator and 14 reproducibility fixture tests
+passed again. This establishes 4 KiB execution of the identical installed
+binaries and static 16 KiB alignment, not runtime behavior on a 16 KiB
+kernel. No 16 KiB Android test system was used in this checkpoint.
 
 On an installed enforcing AArch64 Android device, execute
 `tests/android-page-size.sh` using its root shell. For the 16 KiB test,

@@ -70,7 +70,7 @@ remaining numbered checkpoints, not a parallel replacement roadmap.
 | 2.1 | Audit existing Nix configuration and GitHub workflows | **Complete** — [audit](build-infrastructure-audit.md) |
 | 2.2 | Evaluate Nix versus conventional Go cross-compilation | **Complete** — [decision: retain Nix and native ARM64 CI](build-method-decision.md) |
 | 2.3 | Reproducible ARM64 builds | **Complete** — [native ARM64 rebuild gate passed](arm64-reproducibility.md) |
-| 2.4 | Android and 16 KiB page-size compatibility | In progress — [mandatory ELF gate and device qualification](android-page-size.md) |
+| 2.4 | Android and 16 KiB page-size compatibility | In progress — [mandatory ELF gate and 4 KiB device smoke passed; native CI and 16 KiB runtime qualification pending](android-page-size.md) |
 | 2.5 | Networking utilities | Pending |
 | 2.6 | GitHub Actions compilation and regression testing, including dedicated patch-applicability checks | Pending |
 | 2.7 | Latest stable Tailscale source and dependency pinning | Pending |
