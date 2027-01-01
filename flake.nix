@@ -24,6 +24,7 @@
           ./patches/0011-iptables-only-locking.patch
           ./patches/0012-root-only-localapi.patch
           ./patches/0013-firewall-initialization-safety.patch
+          ./patches/0014-magisk-daemon-lifecycle.patch
         ];
         patchFlags = [ "-p1" "--fuzz=0" ];
         # Apply only to the main build's copied vendor tree, preserving vendorHash.
@@ -54,6 +55,7 @@
           go test -count=1 -run '^(TestBusyboxParseVersion|TestCIDRDiff|TestUpdateMagicsockPortChange|TestGetV6AvailableNilNFR|TestOrphanedAddrs)$' ./wgengine/router/osrouter
           go test -count=1 -run '^(TestRouterStates|TestRuleDeletedEvent|TestAddRemoveRules|TestSetSkipsNetfilterAddonsWhenSetupFails|TestSetRemovesOrphanedTailscaleAddrs|TestSetRemovesOrphanWithNetfilter|TestSetInstallsLoopbackRuleForExistingAddr|TestSetOrphanScanGatedByAddrChange|TestSetOrphanScanNotRetriedOnDuplicateLocalAddrs|TestSetKeepsNonTailscaleAddrs|TestSetSkipsV6OrphansWhenV6Unavailable|TestSetSkipsV6WhenInterfaceV6Unusable|TestSetSnapshotsV6Usable|TestCleanUpRemovesAllTailscaleAddrs|TestCleanUpRemovesV6OrphanWithoutNetfilter|TestCleanUpKeepsNearRangeAddrs|TestCleanUpOnlyTouchesTunInterface)$' ./wgengine/router/osrouter
           go test -count=1 -run '^TestMagiskStorageFlags$' ./cmd/tailscaled
+          go test -count=1 -v -timeout=2m -run '^TestMagiskLifecycle' ./cmd/tailscaled ./wgengine/router/osrouter
           go test -count=1 -run '^TestMagiskSocketOverride$' ./cmd/tailscale/cli
           # Linux integration sessions otherwise use FHS paths absent in Nix.
           # Supply a usable shell only for the current sandbox account.

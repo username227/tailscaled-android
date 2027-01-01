@@ -1,14 +1,14 @@
 # tailscaled-android
 
-A Magisk module that runs `tailscaled` on Android, with Tailscale SSH and MagicDNS working out of the box. Everything is built declaratively and statically linked with Nix, so you can build it yourself:
+A Magisk module that runs `tailscaled` on Android, with Tailscale SSH. This development branch is not device-qualified; Android-wide MagicDNS interception is temporarily disabled pending DNS lifecycle review. Everything is built declaratively and statically linked with Nix, so you can build it yourself:
 
 ```console
 $ nix build .#packages.aarch64-linux.default
 $ ls result/
-tailscaled-magisk-1.104.5.zip
+tailscaled-magisk-1.104.7.zip
 ```
 
-All the magic is in [patches/](patches/), [flake.nix](flake.nix) and [module/magicdns.sh](module/magicdns.sh).
+All the magic is in [patches/](patches/), [flake.nix](flake.nix) and the [module startup scripts](module/).
 
 Thank you to the blog [Full-Featured Tailscale on Android and Remote Unlocking](https://www.kxxt.dev/blog/full-tailscale-on-android-and-remote-unlocking/#patching-tailscale-for-android) for pointers on ip rules and netd fwmarks.
 

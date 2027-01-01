@@ -1,0 +1,1276 @@
+diff --git a/cmd/tailscaled/tailscaled.go b/cmd/tailscaled/tailscaled.go
+--- a/cmd/tailscaled/tailscaled.go
++++ b/cmd/tailscaled/tailscaled.go
+@@ -128,6 +128,7 @@
+ 	tunname string
+ 
+ 	cleanUp             bool
++	magiskStop          bool
+ 	confFile            string // empty, file path, or "vm:user-data"
+ 	debug               string
+ 	port                uint16
+@@ -217,6 +218,7 @@
+ 	printVersion := false
+ 	flag.IntVar(&args.verbose, "verbose", defaultVerbosity(), "log verbosity level; 0 is default, 1 or higher are increasingly verbose")
+ 	flag.BoolVar(&args.cleanUp, "cleanup", false, "clean up system state and exit")
++	flag.BoolVar(&args.magiskStop, "magisk-stop", false, "request the Magisk daemon to stop, wait for exclusive ownership, then clean up")
+ 	if buildfeatures.HasDebug {
+ 		flag.StringVar(&args.debug, "debug", "", "listen address ([ip]:port) of optional debug server")
+ 	}
+@@ -479,7 +481,11 @@
+ var logPol *logpolicy.Policy // or nil if not used
+ var debugMux *http.ServeMux
+ 
+-func run() (err error) {
++func run() error {
++	return withMagiskLifecycle(args.magiskStop, args.cleanUp, runLocked)
++}
++
++func runLocked(ctx context.Context) (err error) {
+ 	var logf logger.Logf = log.Printf
+ 
+ 	// Install an event bus as early as possible, so that it's
+@@ -563,18 +569,38 @@
+ 	if envknob.Bool("TS_PLEASE_PANIC") {
+ 		panic("TS_PLEASE_PANIC asked us to panic")
+ 	}
++	// The lifecycle lock is already held. Refuse to touch unidentified
++	// legacy routing or DNS state before the inherited cleanup.
++	if err := magiskNetworkPreflight(ctx); err != nil {
++		return err
++	}
+ 	// Always clean up, even if we're going to run the server. This covers cases
+ 	// such as when a system was rebooted without shutting down, or tailscaled
+ 	// crashed, and would for example restore system DNS configuration.
+ 	dns.CleanUp(logf, netMon, sys.Bus.Get(), sys.HealthTracker.Get(), args.tunname)
+ 	router.CleanUp(logf, netMon, args.tunname)
+ 	// If the cleanUp flag was passed, then exit.
+-	if args.cleanUp {
++	if args.cleanUp || args.magiskStop {
+ 		return nil
+ 	}
++	// Retry best-effort kernel cleanup after shutdown or startup failure,
++	// while still holding exclusive ownership and after the backend exits.
++	if runtime.GOOS == "linux" {
++		defer func() {
++			if preflightErr := magiskNetworkPreflight(context.Background()); preflightErr != nil {
++				err = errors.Join(err, fmt.Errorf("refusing final global cleanup: %w", preflightErr))
++				return
++			}
++			dns.CleanUp(logf, netMon, sys.Bus.Get(), sys.HealthTracker.Get(), args.tunname)
++			router.CleanUp(logf, netMon, args.tunname)
++		}()
++	}
++	if ctx.Err() != nil {
++		return nil
++	}
+ 
+ 	if args.statepath == "" && args.statedir == "" {
+-		log.Fatalf("--statedir (or at least --state) is required")
++		return errors.New("--statedir (or at least --state) is required")
+ 	}
+ 	if err := trySynologyMigration(statePathOrDefault()); err != nil {
+ 		log.Printf("error in synology migration: %v", err)
+@@ -592,7 +618,7 @@
+ 		hostinfo.SetApp(app)
+ 	}
+ 
+-	return startIPNServer(context.Background(), logf, publicLogID, sys)
++	return startIPNServer(ctx, logf, publicLogID, sys)
+ }
+ 
+ var (
+@@ -622,6 +648,7 @@
+ 	// interrupted from the TTY or killed by a service manager.
+ 	interrupt := make(chan os.Signal, 1)
+ 	signal.Notify(interrupt, syscall.SIGINT, syscall.SIGTERM)
++	defer signal.Stop(interrupt)
+ 	// SIGPIPE sometimes gets generated when CLIs disconnect from
+ 	// tailscaled. The default action is to terminate the process, we
+ 	// want to keep running.
+@@ -656,8 +683,11 @@
+ 		debugMux.HandleFunc("/debug/ipn", srv.ServeHTMLStatus)
+ 	}
+ 	var lbErr syncs.AtomicValue[error]
++	backendDone := make(chan struct{})
++	var backend *ipnlocal.LocalBackend
+ 
+ 	go func() {
++		defer close(backendDone)
+ 		t0 := time.Now()
+ 		if s, ok := envknob.LookupInt("TS_DEBUG_BACKEND_DELAY_SEC"); ok {
+ 			d := time.Duration(s) * time.Second
+@@ -669,8 +699,15 @@
+ 				return
+ 			}
+ 		}
++		if ctx.Err() != nil {
++			return
++		}
+ 		lb, err := getLocalBackend(ctx, logf, logID, sys)
+ 		if err == nil {
++			backend = lb
++			if ctx.Err() != nil {
++				return
++			}
+ 			logf("got LocalBackend in %v", time.Since(t0).Round(time.Millisecond))
+ 			if lb.Prefs().Valid() {
+ 				if err := lb.Start(ipn.Options{}); err != nil {
+@@ -690,8 +727,16 @@
+ 	}()
+ 
+ 	err = srv.Run(ctx, ln)
+-
+-	if err != nil && lbErr.Load() != nil {
++	cancel()
++	// Server.Run may finish before startup publishes its backend. Join
++	// the startup goroutine and shut down any late backend before cleanup
++	// or release of the global lifecycle lock. Shutdown is idempotent.
++	<-backendDone
++	if backend != nil {
++		backend.Shutdown()
++	}
++
++	if lbErr.Load() != nil {
+ 		return fmt.Errorf("getLocalBackend error: %v", lbErr.Load())
+ 	}
+ 
+@@ -726,6 +771,15 @@
+ 	if err != nil {
+ 		return nil, fmt.Errorf("createEngine: %w", err)
+ 	}
++	// If backend construction fails after the engine was created, close
++	// it before returning. A successful backend owns its engine.
++	defer func() {
++		if retErr != nil {
++			e := sys.Engine.Get()
++			e.Close()
++			<-e.Done()
++		}
++	}()
+ 	if onlyNetstack && !buildfeatures.HasNetstack {
+ 		return nil, errors.New("userspace-networking support is not compiled in to this binary")
+ 	}
+@@ -795,7 +849,8 @@
+ 
+ 	if ns != nil {
+ 		if err := ns.Start(lb); err != nil {
+-			log.Fatalf("failed to start netstack: %v", err)
++			lb.Shutdown()
++			return nil, fmt.Errorf("failed to start netstack: %w", err)
+ 		}
+ 	}
+ 	if buildfeatures.HasTPM && args.hardwareAttestation.v {
+@@ -964,7 +1019,8 @@
+ 	}
+ 	ln, err := net.Listen("tcp", addr)
+ 	if err != nil {
+-		log.Fatalf("debug server: %v", err)
++		logf("debug server: %v", err)
++		return
+ 	}
+ 	if strings.HasSuffix(addr, ":0") {
+ 		// Log kernel-selected port number so integration tests
+@@ -975,7 +1031,7 @@
+ 		Handler: mux,
+ 	}
+ 	if err := srv.Serve(ln); err != nil {
+-		log.Fatal(err)
++		logf("debug server: %v", err)
+ 	}
+ }
+ 
+diff --git a/cmd/tailscaled/magisk_lifecycle_linux.go b/cmd/tailscaled/magisk_lifecycle_linux.go
+new file mode 100644
+--- /dev/null
++++ b/cmd/tailscaled/magisk_lifecycle_linux.go
+@@ -0,0 +1,344 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build linux && !android
++
++package main
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"os"
++	"os/exec"
++	"os/signal"
++	"path/filepath"
++	"strings"
++	"syscall"
++	"time"
++
++	"golang.org/x/sys/unix"
++	"tailscale.com/ipn/store"
++	"tailscale.com/wgengine/router/osrouter"
++)
++
++const magiskLifecycleDir = "/data/adb/tailscale"
++
++var errMagiskBusy = errors.New("another Magisk tailscaled owns the lifecycle lock")
++
++// The fixed lock is independent of the LocalAPI socket, tun and storage flags.
++// Never unlink it. All cooperating daemon/cleanup/stop invocations use the
++// same protected directory and inode.
++func acquireMagiskLock(dir string, uid uint32) (*os.File, error) {
++	info, err := os.Lstat(dir)
++	if err != nil {
++		return nil, err
++	}
++	st, ok := info.Sys().(*syscall.Stat_t)
++	if !ok || !info.IsDir() || info.Mode().Perm() != 0700 || info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 || st.Uid != uid {
++		return nil, errors.New("unsafe Magisk lifecycle directory")
++	}
++	path := filepath.Join(dir, ".magisk.lock")
++	fd, err := unix.Open(path, unix.O_RDWR|unix.O_CREAT|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0600)
++	if err != nil {
++		return nil, fmt.Errorf("open lifecycle lock: %w", err)
++	}
++	f := os.NewFile(uintptr(fd), path)
++	var fs unix.Stat_t
++	if err := unix.Fstat(fd, &fs); err != nil {
++		f.Close()
++		return nil, err
++	}
++	if fs.Mode&unix.S_IFMT != unix.S_IFREG || fs.Mode&07777 != 0600 || fs.Uid != uid || fs.Nlink != 1 {
++		f.Close()
++		return nil, errors.New("unsafe Magisk lifecycle lock file")
++	}
++	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
++		f.Close()
++		if errors.Is(err, unix.EWOULDBLOCK) {
++			return nil, errMagiskBusy
++		}
++		return nil, fmt.Errorf("lock lifecycle: %w", err)
++	}
++	return f, nil
++}
++
++func magiskControlPath(dir string) string { return filepath.Join(dir, ".magisk-stop.sock") }
++
++// Called only with the lifecycle lock held; never remove an arbitrary path.
++func removeMagiskControlSocket(dir string, uid uint32) error {
++	path := magiskControlPath(dir)
++	info, err := os.Lstat(path)
++	if errors.Is(err, os.ErrNotExist) {
++		return nil
++	}
++	if err != nil {
++		return err
++	}
++	st, ok := info.Sys().(*syscall.Stat_t)
++	if !ok || info.Mode()&os.ModeSocket == 0 || st.Uid != uid {
++		return errors.New("unsafe Magisk stop socket")
++	}
++	return os.Remove(path)
++}
++
++func magiskPeerUID(c *net.UnixConn) (uint32, error) {
++	raw, err := c.SyscallConn()
++	if err != nil {
++		return 0, err
++	}
++	var cred *unix.Ucred
++	var sockErr error
++	if err := raw.Control(func(fd uintptr) {
++		cred, sockErr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
++	}); err != nil {
++		return 0, err
++	}
++	if sockErr != nil {
++		return 0, sockErr
++	}
++	return cred.Uid, nil
++}
++
++// The private, peer-authenticated Unix socket requests cancellation, not a
++// process-name kill or PID-file signal. The daemon must hold the flock.
++func startMagiskStopListener(dir string, uid uint32, cancel context.CancelFunc) (func(), error) {
++	if err := removeMagiskControlSocket(dir, uid); err != nil {
++		return nil, err
++	}
++	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: magiskControlPath(dir), Net: "unix"})
++	if err != nil {
++		return nil, err
++	}
++	if err := os.Chmod(magiskControlPath(dir), 0600); err != nil {
++		ln.Close()
++		return nil, err
++	}
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		for {
++			c, err := ln.AcceptUnix()
++			if err != nil {
++				return
++			}
++			c.SetDeadline(time.Now().Add(time.Second))
++			peer, err := magiskPeerUID(c)
++			var command [5]byte
++			if err == nil && peer == uid {
++				if _, err := io.ReadFull(c, command[:]); err == nil && string(command[:]) == "stop\n" {
++					c.Write([]byte("ok\n"))
++					cancel()
++				}
++			}
++			c.Close()
++		}
++	}()
++	return func() {
++		ln.Close()
++		<-done
++	}, nil
++}
++
++func requestMagiskStop(dir string, uid uint32) bool {
++	conn, err := net.DialTimeout("unix", magiskControlPath(dir), 300*time.Millisecond)
++	if err != nil {
++		return false
++	}
++	defer conn.Close()
++	c, ok := conn.(*net.UnixConn)
++	if !ok {
++		return false
++	}
++	peer, err := magiskPeerUID(c)
++	if err != nil || peer != uid {
++		return false
++	}
++	c.SetDeadline(time.Now().Add(time.Second))
++	if _, err := c.Write([]byte("stop\n")); err != nil {
++		return false
++	}
++	var ack [3]byte
++	_, err = io.ReadFull(c, ack[:])
++	return err == nil && string(ack[:]) == "ok\n"
++}
++
++// Wait for the owner's cleanup to finish before obtaining the lock ourselves.
++// If another daemon starts after the acknowledged request, do not signal it.
++func acquireMagiskStopLock(ctx context.Context, dir string, uid uint32) (*os.File, error) {
++	requested := false
++	for {
++		if err := ctx.Err(); err != nil {
++			return nil, fmt.Errorf("waiting for Magisk daemon shutdown: %w", err)
++		}
++		f, err := acquireMagiskLock(dir, uid)
++		if err == nil || !errors.Is(err, errMagiskBusy) {
++			return f, err
++		}
++		if !requested {
++			requested = requestMagiskStop(dir, uid)
++		}
++		select {
++		case <-ctx.Done():
++		case <-time.After(100 * time.Millisecond):
++		}
++	}
++}
++
++// Prevent explicit flags from accidentally replacing the persistent lock
++// inode or the stop socket. Resolve existing parent symlinks as well as
++// comparing the existing inode (if any).
++func checkMagiskReservedPaths(dir string, paths ...string) error {
++	for _, path := range paths {
++		if path == "" {
++			continue
++		}
++		abs, err := filepath.Abs(path)
++		if err != nil {
++			return err
++		}
++		if parent, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
++			abs = filepath.Join(parent, filepath.Base(abs))
++		}
++		for _, reserved := range []string{filepath.Join(dir, ".magisk.lock"), magiskControlPath(dir)} {
++			if abs == reserved {
++				return fmt.Errorf("path %q is reserved for Magisk lifecycle", path)
++			}
++			a, aerr := os.Stat(abs)
++			b, berr := os.Stat(reserved)
++			if aerr == nil && berr == nil && os.SameFile(a, b) {
++				return fmt.Errorf("path %q aliases a reserved Magisk lifecycle inode", path)
++			}
++		}
++	}
++	return nil
++}
++
++// Catch a live older instance at the requested or known default/legacy
++// socket even if it predates the flock. A stale socket may be replaced by
++// safesocket only after this read-only check and the routing preflight.
++func checkInactiveLocalSocket(path string) error {
++	if path == "" {
++		return nil
++	}
++	info, err := os.Lstat(path)
++	if errors.Is(err, os.ErrNotExist) {
++		return nil
++	}
++	if err != nil {
++		return err
++	}
++	st, ok := info.Sys().(*syscall.Stat_t)
++	if !ok || info.Mode()&os.ModeSocket == 0 || st.Uid != uint32(os.Geteuid()) {
++		return fmt.Errorf("unsafe existing LocalAPI path %q", path)
++	}
++	c, err := net.DialTimeout("unix", path, time.Second)
++	if err == nil {
++		c.Close()
++		return fmt.Errorf("another daemon is listening at %q", path)
++	}
++	if !errors.Is(err, unix.ECONNREFUSED) && !errors.Is(err, os.ErrNotExist) {
++		return fmt.Errorf("cannot verify inactive LocalAPI socket %q: %w", path, err)
++	}
++	return nil
++}
++
++// Keep the same ancestor policy as prepare-state.sh for manual launches;
++// the root/system-owned Android directories are trusted, not arbitrary
++// writable or symlinked ancestors.
++func validateMagiskLifecycleAncestors() error {
++	for _, path := range []string{"/data", "/data/adb"} {
++		info, err := os.Lstat(path)
++		if err != nil {
++			return err
++		}
++		st, ok := info.Sys().(*syscall.Stat_t)
++		if !ok || !info.IsDir() {
++			return fmt.Errorf("unsafe Magisk ancestor %q", path)
++		}
++		mode := st.Mode & 07777
++		if st.Uid == 0 && mode&022 == 0 {
++			continue
++		}
++		if path == "/data" && st.Uid == 1000 && st.Gid == 1000 && mode&^uint32(0771) == 0 && mode&0700 == 0700 {
++			continue
++		}
++		return fmt.Errorf("unsafe Magisk ancestor ownership or mode: %q", path)
++	}
++	return nil
++}
++
++func withMagiskLifecycle(stop, cleanup bool, runLocked func(context.Context) error) error {
++	if os.Geteuid() != 0 {
++		return errors.New("Magisk tailscaled lifecycle requires root")
++	}
++	if err := validateMagiskLifecycleAncestors(); err != nil {
++		return err
++	}
++	var lock *os.File
++	var err error
++	if stop {
++		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
++		defer cancel()
++		lock, err = acquireMagiskStopLock(ctx, magiskLifecycleDir, 0)
++	} else {
++		lock, err = acquireMagiskLock(magiskLifecycleDir, 0)
++	}
++	if err != nil {
++		return err
++	}
++	defer lock.Close()
++	if err := checkMagiskReservedPaths(magiskLifecycleDir, args.statepath, strings.TrimPrefix(statePathOrDefault(), store.TPMPrefix), args.statedir, args.socketpath); err != nil {
++		return err
++	}
++	// A previous installation does not necessarily know about our flock.
++	for _, path := range []string{args.socketpath, filepath.Join(magiskLifecycleDir, "tailscaled.sock"), filepath.Join(magiskLifecycleDir, "run", "tailscaled.sock")} {
++		if err := checkInactiveLocalSocket(path); err != nil {
++			return err
++		}
++	}
++	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
++	defer cancel()
++	// Cleanup/stop is an exclusive operation, not a new daemon listener.
++	if stop || cleanup {
++		if err := removeMagiskControlSocket(magiskLifecycleDir, 0); err != nil {
++			return err
++		}
++	} else {
++		closeListener, err := startMagiskStopListener(magiskLifecycleDir, 0, cancel)
++		if err != nil {
++			return err
++		}
++		defer closeListener()
++	}
++	return runLocked(ctx)
++}
++
++// Before any inherited chain cleanup, check for the older module's policy
++// rules or DNS chain. Their ownership has not been established.
++func magiskNetworkPreflight(ctx context.Context) error {
++	if err := osrouter.MagiskPolicyPreflight(); err != nil {
++		return fmt.Errorf("routing migration preflight: %w", err)
++	}
++	queryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
++	defer cancel()
++	out, err := exec.CommandContext(queryCtx, "iptables", "-w", "5", "-t", "nat", "-S").CombinedOutput()
++	if err != nil {
++		return fmt.Errorf("cannot inspect legacy DNS rules: %w: %s", err, out)
++	}
++	return checkLegacyMagicDNS(string(out))
++}
++
++func checkLegacyMagicDNS(rules string) error {
++	for _, line := range strings.Split(rules, "\n") {
++		fields := strings.Fields(line)
++		for i := 0; i+1 < len(fields); i++ {
++			if (fields[i] == "-N" || fields[i] == "-A" || fields[i] == "-j" || fields[i] == "-g") && fields[i+1] == "magicdns" {
++				return errors.New("legacy magicdns chain present; disable old module and reboot before migration")
++			}
++		}
++	}
++	return nil
++}
+diff --git a/cmd/tailscaled/magisk_lifecycle_other.go b/cmd/tailscaled/magisk_lifecycle_other.go
+new file mode 100644
+--- /dev/null
++++ b/cmd/tailscaled/magisk_lifecycle_other.go
+@@ -0,0 +1,20 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build !linux || android
++
++package main
++
++import (
++	"context"
++	"errors"
++)
++
++func withMagiskLifecycle(stop, cleanup bool, runLocked func(context.Context) error) error {
++	if stop {
++		return errors.New("Magisk stop is only available on Linux")
++	}
++	return runLocked(context.Background())
++}
++
++func magiskNetworkPreflight(context.Context) error { return nil }
+diff --git a/cmd/tailscaled/magisk_lifecycle_linux_test.go b/cmd/tailscaled/magisk_lifecycle_linux_test.go
+new file mode 100644
+--- /dev/null
++++ b/cmd/tailscaled/magisk_lifecycle_linux_test.go
+@@ -0,0 +1,270 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build linux && !android
++
++package main
++
++import (
++	"bufio"
++	"context"
++	"errors"
++	"fmt"
++	"net"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"testing"
++	"time"
++)
++
++// Use a short, genuinely 0700 path; testing.TempDir's child directory
++// can inherit a more permissive umask, and Unix paths are length-limited.
++func magiskTestDir(t *testing.T) string {
++	t.Helper()
++	dir, err := os.MkdirTemp("", "ts-life-")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { os.RemoveAll(dir) })
++	return dir
++}
++
++func TestMagiskLifecycleLock(t *testing.T) {
++	uid := uint32(os.Geteuid())
++	if dir := os.Getenv("TS_MAGISK_LOCK_TEST_CHILD"); dir != "" {
++		f, err := acquireMagiskLock(dir, uid)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer f.Close()
++		fmt.Println("locked")
++		time.Sleep(time.Minute)
++		return
++	}
++	dir := magiskTestDir(t)
++	cmd := exec.Command(os.Args[0], "-test.run=^TestMagiskLifecycleLock$")
++	cmd.Env = append(os.Environ(), "TS_MAGISK_LOCK_TEST_CHILD="+dir)
++	stdout, err := cmd.StdoutPipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	cmd.Stderr = os.Stderr
++	if err := cmd.Start(); err != nil {
++		t.Fatal(err)
++	}
++	exited := false
++	t.Cleanup(func() {
++		if !exited {
++			cmd.Process.Kill()
++			cmd.Wait()
++		}
++	})
++	lines := bufio.NewScanner(stdout)
++	ready := make(chan bool, 1)
++	go func() {
++		for lines.Scan() {
++			if lines.Text() == "locked" {
++				ready <- true
++				return
++			}
++		}
++		ready <- false
++	}()
++	select {
++	case ok := <-ready:
++		if !ok {
++			t.Fatal("child did not acquire lock")
++		}
++	case <-time.After(10 * time.Second):
++		t.Fatal("waiting for child lock")
++	}
++	if f, err := acquireMagiskLock(dir, uid); !errors.Is(err, errMagiskBusy) {
++		if f != nil {
++			f.Close()
++		}
++		t.Fatalf("second process did not reject live owner: %v", err)
++	}
++	before, err := os.Stat(filepath.Join(dir, ".magisk.lock"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := cmd.Process.Kill(); err != nil {
++		t.Fatal(err)
++	}
++	cmd.Wait()
++	exited = true
++	f, err := acquireMagiskLock(dir, uid)
++	if err != nil {
++		t.Fatalf("lock not released by process death: %v", err)
++	}
++	defer f.Close()
++	after, err := f.Stat()
++	if err != nil || !os.SameFile(before, after) {
++		t.Fatal("persistent lock inode replaced after owner died")
++	}
++}
++
++func TestMagiskLifecycleStop(t *testing.T) {
++	uid := uint32(os.Geteuid())
++	dir := magiskTestDir(t)
++	lock, err := acquireMagiskLock(dir, uid)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer lock.Close()
++	ownerCtx, cancelOwner := context.WithCancel(context.Background())
++	defer cancelOwner()
++	closeListener, err := startMagiskStopListener(dir, uid, cancelOwner)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer closeListener()
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	type result struct {
++		f   *os.File
++		err error
++	}
++	results := make(chan result, 1)
++	go func() {
++		f, err := acquireMagiskStopLock(ctx, dir, uid)
++		results <- result{f, err}
++	}()
++	select {
++	case <-ownerCtx.Done():
++	case <-ctx.Done():
++		t.Fatal("stop request did not cancel the owner")
++	}
++	// Simulate asynchronous cleanup: the stop caller must still wait for
++	// release of the owner's lock, not merely receipt of the acknowledgment.
++	select {
++	case res := <-results:
++		if res.f != nil {
++			res.f.Close()
++		}
++		t.Fatalf("stop returned before owner cleanup completed: %v", res.err)
++	default:
++	}
++	if f, err := acquireMagiskLock(dir, uid); !errors.Is(err, errMagiskBusy) {
++		if f != nil {
++			f.Close()
++		}
++		t.Fatal("stop released the live owner's lock")
++	}
++	closeListener()
++	lock.Close()
++	select {
++	case res := <-results:
++		if res.err != nil {
++			t.Fatal(res.err)
++		}
++		res.f.Close()
++	case <-ctx.Done():
++		t.Fatal("stop did not acquire lock after owner's cleanup")
++	}
++}
++
++func TestMagiskLifecycleUnsafePaths(t *testing.T) {
++	uid := uint32(os.Geteuid())
++	dir := magiskTestDir(t)
++	reserved := filepath.Join(dir, ".magisk.lock")
++	target := filepath.Join(dir, "target")
++	if err := os.WriteFile(target, []byte("preserve"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Symlink(target, reserved); err != nil {
++		t.Fatal(err)
++	}
++	if f, err := acquireMagiskLock(dir, uid); err == nil {
++		f.Close()
++		t.Fatal("symlink lock accepted")
++	}
++	if err := os.Remove(reserved); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Link(target, reserved); err != nil {
++		t.Fatal(err)
++	}
++	if f, err := acquireMagiskLock(dir, uid); err == nil {
++		f.Close()
++		t.Fatal("hardlink lock accepted")
++	}
++	if err := os.Remove(reserved); err != nil {
++		t.Fatal(err)
++	}
++	lock, err := acquireMagiskLock(dir, uid)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer lock.Close()
++	if err := checkMagiskReservedPaths(dir, reserved); err == nil {
++		t.Fatal("reserved lock path accepted as a state/socket override")
++	}
++	alias := filepath.Join(dir, "link")
++	if err := os.Symlink(reserved, alias); err != nil {
++		t.Fatal(err)
++	}
++	if err := checkMagiskReservedPaths(dir, alias); err == nil {
++		t.Fatal("alias of lock inode accepted")
++	}
++	if err := os.WriteFile(magiskControlPath(dir), []byte("preserve"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	if err := removeMagiskControlSocket(dir, uid); err == nil {
++		t.Fatal("non-socket control path accepted")
++	}
++	if got, err := os.ReadFile(magiskControlPath(dir)); err != nil || string(got) != "preserve" {
++		t.Fatal("unexpected path was removed")
++	}
++}
++
++func TestMagiskLifecyclePreflight(t *testing.T) {
++	for _, rules := range []string{"-N magicdns", "-A OUTPUT -p udp -j magicdns", "-A magicdns -j RETURN", "-A OUTPUT -g magicdns"} {
++		if err := checkLegacyMagicDNS(rules); err == nil {
++			t.Fatalf("accepted legacy rules %q", rules)
++		}
++	}
++	if err := checkLegacyMagicDNS("-N vendor_dns\n-A OUTPUT -j vendor_dns"); err != nil {
++		t.Fatal(err)
++	}
++	dir := magiskTestDir(t)
++	path := filepath.Join(dir, "api.sock")
++	if err := checkInactiveLocalSocket(path); err != nil {
++		t.Fatal(err)
++	}
++	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	ln.SetUnlinkOnClose(false)
++	if err := checkInactiveLocalSocket(path); err == nil {
++		t.Fatal("live pre-flock daemon socket accepted")
++	}
++	ln.Close()
++	if err := checkInactiveLocalSocket(path); err != nil {
++		t.Fatalf("stale socket refused: %v", err)
++	}
++}
++
++
++// A connected peer whose kernel UID is not the expected UID cannot stop
++// the owner. Use the actual Unix credentials, not a synthetic HTTP actor.
++func TestMagiskLifecycleStopPeerMismatch(t *testing.T) {
++	dir := magiskTestDir(t)
++	uid := uint32(os.Geteuid())
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	closeListener, err := startMagiskStopListener(dir, uid+1, cancel)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer closeListener()
++	if requestMagiskStop(dir, uid) {
++		t.Fatal("unexpected stop acknowledgement for wrong peer UID")
++	}
++	if ctx.Err() != nil {
++		t.Fatal("wrong peer UID cancelled owner")
++	}
++}
+diff --git a/wgengine/router/osrouter/router_linux.go b/wgengine/router/osrouter/router_linux.go
+--- a/wgengine/router/osrouter/router_linux.go
++++ b/wgengine/router/osrouter/router_linux.go
+@@ -74,6 +74,7 @@
+ 	// ruleRestorePending is whether a timer has been started to
+ 	// restore deleted ip rules.
+ 	ruleRestorePending atomic.Bool
++	policyActive       atomic.Bool // true only after successful Up
+ 	ipRuleFixLimiter   *rate.Limiter
+ 
+ 	// Various feature checks for the network stack.
+@@ -103,6 +104,7 @@
+ 	// Per-router constructor seam; production uses linuxfw.New.
+ 	newNetfilterRunner func(logger.Logf, string) (linuxfw.NetfilterRunner, error)
+ 
++	closeMu           sync.Mutex // serializes Close, independent of event callbacks
+ 	mu                sync.Mutex
+ 	addrs             map[netip.Prefix]bool
+ 	lastScanAddrs     set.Set[netip.Prefix] // desired addrs at the last successful orphan scan; nil until the first scan
+@@ -113,6 +115,7 @@
+ 	connmarkEnabled   bool // whether connmark rules are currently enabled
+ 	connmarkDirty     bool // an incomplete add or delete needs reconciliation
+ 	netfilterMode     preftype.NetfilterMode
++	netfilterDirty    bool // incomplete firewall mode transition
+ 	cgnatMode         linuxfw.CGNATMode
+ 	magicsockPortV4   uint16
+ 	magicsockPortV6   uint16
+@@ -333,6 +336,9 @@
+ //
+ // Only react to changes at the Magisk priority and table.
+ func (r *linuxRouter) onIPRuleDeleted(table uint8, priority uint32) {
++	if r.closed.Load() || !r.policyActive.Load() {
++		return
++	}
+ 	if int(priority) != magiskRulePriority || int(table) != tailscaleRouteTable.Num {
+ 		// Not our rule.
+ 		return
+@@ -352,7 +358,7 @@
+ 	time.AfterFunc(rr.Delay()+250*time.Millisecond, func() {
+ 		r.mu.Lock()
+ 		defer r.mu.Unlock()
+-		if r.ruleRestorePending.Swap(false) && !r.closed.Load() {
++		if r.ruleRestorePending.Swap(false) && !r.closed.Load() && r.policyActive.Load() {
+ 			if err := r.justAddIPRules(); err != nil {
+ 				r.logf("restoring Tailscale policy rules: %v", err)
+ 			}
+@@ -363,55 +369,71 @@
+ func (r *linuxRouter) Up() error {
+ 	r.mu.Lock()
+ 	defer r.mu.Unlock()
++	if r.closed.Load() {
++		return errors.New("router is closed")
++	}
++	r.policyActive.Store(false)
+ 	if err := r.setNetfilterModeLocked(netfilterOff); err != nil {
+ 		return fmt.Errorf("setting netfilter mode: %w", err)
+ 	}
+ 	if err := r.addIPRules(); err != nil {
+-		return fmt.Errorf("adding IP rules: %w", err)
++		return errors.Join(fmt.Errorf("adding IP rules: %w", err), r.delIPRules())
+ 	}
+ 	if err := r.upInterface(); err != nil {
+-		return fmt.Errorf("bringing interface up: %w", err)
+-	}
+-
++		return errors.Join(fmt.Errorf("bringing interface up: %w", err), r.downInterface(), r.delIPRules())
++	}
++
++	r.policyActive.Store(true)
+ 	return nil
+ }
+ 
+ func (r *linuxRouter) Close() error {
++	r.closeMu.Lock()
++	defer r.closeMu.Unlock()
++	// Event callbacks can acquire r.mu, so unregister and wait for them
++	// without holding it. Mark closed first to suppress queued reloads.
++	if !r.closed.Swap(true) {
++		r.policyActive.Store(false)
++		if r.unregNetMon != nil {
++			r.unregNetMon()
++		}
++		r.eventClient.Close()
++	}
+ 	r.mu.Lock()
+ 	defer r.mu.Unlock()
+-	r.closed.Store(true)
+-	if r.unregNetMon != nil {
+-		r.unregNetMon()
+-	}
+-	r.eventClient.Close()
+-
+-	// Close can be called after Up failed to construct a runner.
++
++	// Each cleanup step must run even if another fails. Close may be
++	// called with no runner, or after a partial firewall transition.
++	var errs []error
++	addErr := func(step string, err error) {
++		if err != nil {
++			errs = append(errs, fmt.Errorf("%s: %w", step, err))
++		}
++	}
++	addErr("bringing interface down", r.downInterface())
++	addErr("removing policy rules", r.delIPRules())
+ 	if r.nfr != nil {
+-		if err := r.nfr.DelConnmarkSaveRule(); err != nil {
+-			r.logf("warning: failed to delete connmark rules: %v", err)
+-		}
+-	}
+-
+-	// Even if bringing the interface down fails, try to remove policy rules.
+-	if err := errors.Join(r.downInterface(), r.delIPRules()); err != nil {
+-		return err
+-	}
+-	// Do not try to construct a new runner during shutdown if none was
+-	// ever created.
+-	if r.nfr != nil {
+-		if err := r.setNetfilterModeLocked(netfilterOff); err != nil {
+-			return err
+-		}
+-	}
+-	if err := r.delRoutes(); err != nil {
+-		return err
+-	}
+-
+-	r.addrs = nil
+-	r.routes = nil
+-	r.localRoutes = nil
+-
+-	return nil
++		addErr("removing connmark rules", r.nfr.DelConnmarkSaveRule())
++		if r.netfilterMode != netfilterOff || r.netfilterDirty {
++			addErr("removing firewall hooks", r.nfr.DelHooks(r.logf))
++			addErr("removing firewall chains", r.nfr.DelChains())
++		}
++	}
++	addErr("removing local routes", r.delRoutes())
++	if len(errs) == 0 {
++		r.netfilterMode = netfilterOff
++		r.netfilterDirty = false
++		r.connmarkEnabled = false
++		r.connmarkDirty = false
++		r.addrs = nil
++		r.routes = nil
++		r.localRoutes = nil
++	}
++	err := errors.Join(errs...)
++	if err != nil {
++		r.logf("router close incomplete: %v", err)
++	}
++	return err
+ }
+ 
+ // setupNetfilterLocked constructs a runner only when one is not present.
+@@ -440,6 +462,9 @@
+ func (r *linuxRouter) Set(cfg *router.Config) error {
+ 	r.mu.Lock()
+ 	defer r.mu.Unlock()
++	if r.closed.Load() {
++		return errors.New("router is closed")
++	}
+ 	// Memoize the tun's IPv6 usability for the duration of this Set so the
+ 	// per-address/route getV6Available calls don't each re-read /proc.
+ 	// snapshotV6Usable runs now; the closure it returns (trailing ()) is
+@@ -466,7 +491,13 @@
+ 		}
+ 	}
+ 	if err := r.setNetfilterModeLocked(cfg.NetfilterMode); err != nil {
+-		errs = append(errs, err)
++		// A failed initial activation must not be followed by address or
++		// route additions. Roll back any chains/hooks it partially created.
++		// Active-mode recovery is handled separately from startup rollback.
++		if r.netfilterMode == netfilterOff && r.netfilterDirty {
++			err = errors.Join(err, r.rollbackInitialFirewallLocked())
++		}
++		return err
+ 	}
+ 
+ 	if !shuttingDown {
+@@ -756,6 +787,19 @@
+ 	return nil
+ }
+ 
++// rollbackInitialFirewallLocked removes partial chains and hooks from a
++// failed off-to-active transition, without rewriting unrelated chains.
++func (r *linuxRouter) rollbackInitialFirewallLocked() error {
++	if r.nfr == nil {
++		return nil
++	}
++	err := errors.Join(r.nfr.DelHooks(r.logf), r.nfr.DelChains())
++	if err == nil {
++		r.netfilterDirty = false
++	}
++	return err
++}
++
+ // setNetfilterModeLocked switches the router to the given netfilter
+ // mode. Netfilter state is created or deleted appropriately to
+ // reflect the new mode, and r.snatSubnetRoutes is updated to reflect
+@@ -771,9 +815,20 @@
+ 		}
+ 	}
+ 
++	// If an earlier initial activation failed to roll back, retry that
++	// cleanup before trying again. Never treat a dirty off state as clean.
++	if r.netfilterMode == netfilterOff && r.netfilterDirty {
++		if err := r.rollbackInitialFirewallLocked(); err != nil {
++			return err
++		}
++	}
+ 	if r.netfilterMode == mode {
+-		return nil
+-	}
++		if r.netfilterDirty {
++			return errors.New("incomplete active firewall transition; shutdown cleanup required")
++		}
++		return nil
++	}
++	r.netfilterDirty = true
+ 
+ 	// Depending on the netfilter mode we switch from and to, we may
+ 	// have created the Tailscale netfilter chains. If so, we have to
+@@ -792,10 +847,7 @@
+ 				return err
+ 			}
+ 			if err := r.nfr.DelChains(); err != nil {
+-				r.logf("note: %v", err)
+-				// harmless, continue.
+-				// This can happen if someone left a ref to
+-				// this table somewhere else.
++				return err
+ 			}
+ 		case netfilterOn:
+ 			if err := r.nfr.DelHooks(r.logf); err != nil {
+@@ -805,10 +857,7 @@
+ 				return err
+ 			}
+ 			if err := r.nfr.DelChains(); err != nil {
+-				r.logf("note: %v", err)
+-				// harmless, continue.
+-				// This can happen if someone left a ref to
+-				// this table somewhere else.
++				return err
+ 			}
+ 		}
+ 		r.snatSubnetRoutes = false
+@@ -893,6 +942,7 @@
+ 	r.netfilterMode = mode
+ 
+ 	if !reprocess {
++		r.netfilterDirty = false
+ 		return nil
+ 	}
+ 
+@@ -916,6 +966,7 @@
+ 		}
+ 	}
+ 
++	r.netfilterDirty = false
+ 	return nil
+ }
+ 
+@@ -1605,12 +1656,15 @@
+ // delRoutes removes any local routes that we added that would not be
+ // cleaned up on interface down.
+ func (r *linuxRouter) delRoutes() error {
++	var errs []error
+ 	for rt := range r.localRoutes {
+ 		if err := r.delThrowRoute(rt); err != nil {
+-			r.logf("failed to delete throw route(%q): %v", rt, err)
+-		}
+-	}
+-	return nil
++			errs = append(errs, fmt.Errorf("deleting throw route %q: %w", rt, err))
++			continue
++		}
++		delete(r.localRoutes, rt)
++	}
++	return errors.Join(errs...)
+ }
+ 
+ // delIPRules removes the policy routing rules that avoid
+diff --git a/wgengine/router/osrouter/policy_magisk_linux.go b/wgengine/router/osrouter/policy_magisk_linux.go
+--- a/wgengine/router/osrouter/policy_magisk_linux.go
++++ b/wgengine/router/osrouter/policy_magisk_linux.go
+@@ -260,3 +260,29 @@
+ 	}
+ 	return errors.Join(errs...)
+ }
++
++// MagiskPolicyPreflight inspects both policy families without changing them.
++// Refuse cleanup as well as startup when another policy could own table 52,
++// or when the locally reserved priority is occupied. Only an exact tagged
++// rule can be treated as ours. This is not a cross-process ownership proof.
++func MagiskPolicyPreflight() error {
++	return magiskPolicyPreflight(magiskNetlinkRules{})
++}
++
++func magiskPolicyPreflight(ops magiskRuleOps) error {
++	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
++		entries, err := ops.list(family)
++		if family == unix.AF_INET6 && (errors.Is(err, unix.EAFNOSUPPORT) || errors.Is(err, unix.EPROTONOSUPPORT)) {
++			continue
++		}
++		if err != nil {
++			return fmt.Errorf("policy family %d: %w", family, err)
++		}
++		for _, entry := range entries {
++			if !entry.exact && (entry.table == uint32(tailscaleRouteTable.Num) || entry.priority == magiskRulePriority) {
++				return fmt.Errorf("foreign policy rule in family %d at priority %d table %d; refusing cleanup or startup", family, entry.priority, entry.table)
++			}
++		}
++	}
++	return nil
++}
+diff --git a/wgengine/router/osrouter/magisk_lifecycle_test.go b/wgengine/router/osrouter/magisk_lifecycle_test.go
+new file mode 100644
+--- /dev/null
++++ b/wgengine/router/osrouter/magisk_lifecycle_test.go
+@@ -0,0 +1,125 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++package osrouter
++
++import (
++	"errors"
++	"testing"
++
++	"golang.org/x/sys/unix"
++	"tailscale.com/util/linuxfw"
++)
++
++// Inject an error after hooks have actually been recorded by the fake.
++type failingMagiskHooks struct {
++	linuxfw.NetfilterRunner
++	fail bool
++}
++
++func (f *failingMagiskHooks) AddHooks() error {
++	if err := f.NetfilterRunner.AddHooks(); err != nil {
++		return err
++	}
++	if f.fail {
++		return errors.New("partial hook installation")
++	}
++	return nil
++}
++
++func TestMagiskLifecyclePartialFirewall(t *testing.T) {
++	r, fake := newTestLinuxRouter(t)
++	nfr := &failingMagiskHooks{NetfilterRunner: fake.nfr, fail: true}
++	r.nfr = nfr
++	cfg := &Config{
++		NetfilterMode: netfilterOn,
++		LocalAddrs: mustCIDRs("100.64.0.1/32"),
++		Routes: mustCIDRs("100.64.0.0/10"),
++	}
++	before := fake.String()
++	if err := r.Set(cfg); err == nil {
++		t.Fatal("Set succeeded with incomplete firewall")
++	}
++	if r.netfilterDirty || fake.String() != before {
++		t.Fatalf("partial activation was not rolled back; got %s, want %s", fake.String(), before)
++	}
++	nfr.fail = false
++	if err := r.Set(cfg); err != nil {
++		t.Fatalf("Set retry: %v", err)
++	}
++}
++
++func TestMagiskLifecycleUpRollback(t *testing.T) {
++	r, fake := newTestLinuxRouter(t)
++	if err := r.delIPRules(); err != nil {
++		t.Fatal(err)
++	}
++	fake.up = false
++	injected := errors.New("IPv6 rule creation failed")
++	fake.policy.changeErr = map[int]error{unix.AF_INET6: injected}
++	if err := r.Up(); !errors.Is(err, injected) {
++		t.Fatalf("Up: %v", err)
++	}
++	if fake.up {
++		t.Fatal("interface came up despite failed policy installation")
++	}
++	r.onIPRuleDeleted(52, magiskRulePriority)
++	if r.ruleRestorePending.Load() {
++		t.Fatal("failed Up permitted automatic policy restoration")
++	}
++	for _, entries := range fake.policy.entries {
++		for _, entry := range entries {
++			if entry.exact {
++				t.Fatal("owned rule survived failed Up")
++			}
++		}
++	}
++	fake.policy.changeErr = nil
++	if err := r.Up(); err != nil {
++		t.Fatalf("retry Up: %v", err)
++	}
++}
++
++func TestMagiskLifecycleCloseContinues(t *testing.T) {
++	r, fake := newTestLinuxRouter(t)
++	cfg := &Config{NetfilterMode: netfilterOn, LocalRoutes: mustCIDRs("192.168.0.0/16")}
++	if err := r.Set(cfg); err != nil {
++		t.Fatal(err)
++	}
++	injected := errors.New("policy removal failed")
++	fake.policy.changeErr = map[int]error{unix.AF_INET: injected}
++	if err := r.Close(); !errors.Is(err, injected) {
++		t.Fatalf("Close should propagate cleanup failure: %v", err)
++	}
++	if fake.up || len(fake.routes) != 0 {
++		t.Fatal("independent link/route cleanup was skipped")
++	}
++	nfr := fake.nfr.(*fakeIPTablesRunner)
++	for _, tables := range []map[string][]string{nfr.ipt4, nfr.ipt6} {
++		if _, ok := tables["filter/ts-input"]; ok {
++			t.Fatal("firewall cleanup was skipped")
++		}
++	}
++	fake.policy.changeErr = nil
++	if err := r.Close(); err != nil {
++		t.Fatalf("Close retry: %v", err)
++	}
++}
++
++func TestMagiskLifecyclePolicyPreflight(t *testing.T) {
++	fake := NewFakeOS(t)
++	fake.policy.entries[unix.AF_INET6] = append(fake.policy.entries[unix.AF_INET6], magiskRuleEntry{priority: 18000, table: 52})
++	if err := magiskPolicyPreflight(fake.policy); err == nil {
++		t.Fatal("foreign later rule referencing table 52 accepted")
++	}
++	if fake.policy.changes != 0 {
++		t.Fatal("preflight changed policy rules")
++	}
++	fake.policy.entries[unix.AF_INET6] = []magiskRuleEntry{fakeKernelRule, fake.policy.owned}
++	if err := magiskPolicyPreflight(fake.policy); err != nil {
++		t.Fatal(err)
++	}
++	if fake.policy.changes != 0 {
++		t.Fatal("preflight changed policy rules")
++	}
++}
