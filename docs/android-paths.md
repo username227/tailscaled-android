@@ -15,3 +15,24 @@ Checkpoint 1.15 incorrectly applied Linux root ownership and group-write restric
 Existing root-owned state files must also be non-group/world-writable before permissions are normalized to 0600. Unsafe files are refused, not silently trusted or deleted. This is not proof of historical confidentiality or integrity of migrated state. Existing shell-home contents, direct manual launches and comprehensive migration/lifecycle protection remain separate review items.
 
 The mandatory root CI test uses genuine 1000:1000 ownership and 0771 permissions on a temporary Android-layout ancestor, checks idempotence and unchanged ancestor metadata, and rejects unsafe modes, incorrect owners/groups, symlinks and application of the exception to the adb/state/home directories. Root-owned fixtures continue to exercise the existing protections and reject writable state files without silently changing them.
+
+## Checkpoint 1.23 — validate direct daemon launches
+
+Before startup, the daemon itself validates the protected root, private SSH
+home and temporary directory, state file, requested socket parents, and
+the existing managed certificate/Taildrop directories. State must be a
+root-owned regular single-link file with mode 0600 if present. Existing
+managed directories and files must be root-owned, not group/world-writable,
+and not symlinks, special files or hard-linked regular files. User-managed
+SSH home and temporary contents are not recursively inspected. The daemon
+does not repair unsafe metadata or follow links; module preparation still
+normalizes the default state layout.
+
+Explicit state, statedir and socket flags still parse normally, but actual
+Magisk startup restricts filesystem overrides to canonical absolute paths
+inside the pre-existing protected tree. This deliberately disallows blanket
+upstream external-path and remote-provider overrides; `--state=mem:` remains
+available with a private socket. Existing normal/legacy state paths remain
+unchanged. State and socket paths cannot coincide. Private storage validation
+does not establish historical integrity or confidentiality of old contents,
+nor does it defend against another trusted root process modifying the tree.

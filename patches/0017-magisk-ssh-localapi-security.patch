@@ -1,0 +1,787 @@
+diff --git a/cmd/tailscaled/magisk_lifecycle_linux.go b/cmd/tailscaled/magisk_lifecycle_linux.go
+index 7e1760b..0b969c8 100644
+--- a/cmd/tailscaled/magisk_lifecycle_linux.go
++++ b/cmd/tailscaled/magisk_lifecycle_linux.go
+@@ -299,6 +299,14 @@ func withMagiskLifecycle(stop, cleanup bool, runLocked func(context.Context) err
+ 	if err := checkMagiskReservedPaths(magiskLifecycleDir, args.statepath, strings.TrimPrefix(statePathOrDefault(), store.TPMPrefix), args.statedir, args.socketpath); err != nil {
+ 		return err
+ 	}
++	if !stop && !cleanup {
++		// Includes manual daemon invocations, before any socket or state
++		// provider can create files. This is a process-wide startup umask.
++		if err := validateMagiskStorage(magiskLifecycleDir, args.statedir, strings.TrimPrefix(statePathOrDefault(), store.TPMPrefix), args.socketpath, 0); err != nil {
++			return err
++		}
++		unix.Umask(0077)
++	}
+ 	// A previous installation does not necessarily know about our flock.
+ 	for _, path := range []string{args.socketpath, filepath.Join(magiskLifecycleDir, "tailscaled.sock"), filepath.Join(magiskLifecycleDir, "run", "tailscaled.sock")} {
+ 		if err := checkInactiveLocalSocket(path); err != nil {
+diff --git a/cmd/tailscaled/magisk_lifecycle_other.go b/cmd/tailscaled/magisk_lifecycle_other.go
+index a921bd8..ef3c6e5 100644
+--- a/cmd/tailscaled/magisk_lifecycle_other.go
++++ b/cmd/tailscaled/magisk_lifecycle_other.go
+@@ -8,6 +8,8 @@ package main
+ import (
+ 	"context"
+ 	"errors"
++	"net"
++	"tailscale.com/safesocket"
+ )
+ 
+ func withMagiskLifecycle(stop, cleanup bool, runLocked func(context.Context) error) error {
+@@ -20,3 +22,5 @@ func withMagiskLifecycle(stop, cleanup bool, runLocked func(context.Context) err
+ func magiskNetworkPreflight(context.Context) error { return nil }
+ 
+ func magiskCleanupRoutes() error { return nil }
++
++func magiskListenLocalAPI(path string) (net.Listener, error) { return safesocket.Listen(path) }
+diff --git a/cmd/tailscaled/magisk_storage_linux.go b/cmd/tailscaled/magisk_storage_linux.go
+new file mode 100644
+index 0000000..f605fd9
+--- /dev/null
++++ b/cmd/tailscaled/magisk_storage_linux.go
+@@ -0,0 +1,133 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build linux && !android
++
++package main
++
++import (
++	"errors"
++	"fmt"
++	"io/fs"
++	"net"
++	"os"
++	"path/filepath"
++	"strings"
++	"syscall"
++)
++
++// Validate an existing directory, including every path component below the
++// protected root. Symlinks and writable intermediates are never accepted.
++// Existing legacy run/VarRoot directories may be 0755: the 0700 root is the
++// access boundary. Home/tmp and the root itself must be exactly 0700.
++func checkMagiskDirectory(root, dir string, uid uint32, private bool) error {
++	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
++		return fmt.Errorf("noncanonical Magisk directory %q", dir)
++	}
++	rel, err := filepath.Rel(root, dir)
++	if err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
++		return fmt.Errorf("Magisk directory outside protected storage: %q", dir)
++	}
++	path := root
++	parts := []string{"."}
++	if rel != "." { parts = append(parts, strings.Split(rel, "/")...) }
++	for i, part := range parts {
++		path = filepath.Join(path, part)
++		info, err := os.Lstat(path)
++		if err != nil { return err }
++		st, ok := info.Sys().(*syscall.Stat_t)
++		if !ok || !info.IsDir() || st.Uid != uid ||
++			info.Mode().Perm()&022 != 0 || info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
++			return fmt.Errorf("unsafe Magisk directory %q", path)
++		}
++		if (i == 0 || private && i == len(parts)-1) && (info.Mode().Perm() != 0700 || uid == 0 && st.Gid != 0) {
++			return fmt.Errorf("Magisk directory is not private: %q", path)
++		}
++	}
++	return nil
++}
++
++func checkMagiskFileParent(root, path string, uid uint32) error {
++	if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == root {
++		return fmt.Errorf("noncanonical Magisk file path %q", path)
++	}
++	return checkMagiskDirectory(root, filepath.Dir(path), uid, false)
++}
++
++func checkMagiskStateFile(root, path string, uid uint32) error {
++	if err := checkMagiskFileParent(root, path, uid); err != nil { return err }
++	info, err := os.Lstat(path)
++	if errors.Is(err, os.ErrNotExist) { return nil }
++	if err != nil { return err }
++	st, ok := info.Sys().(*syscall.Stat_t)
++	if !ok || !info.Mode().IsRegular() || st.Uid != uid || st.Nlink != 1 ||
++		info.Mode().Perm() != 0600 || info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
++		return fmt.Errorf("unsafe Magisk state file %q (run module preparation for the default state)", path)
++	}
++	return nil
++}
++
++func validateMagiskStorage(root, statedir, state, socket string, uid uint32) error {
++	for _, path := range []string{root, filepath.Join(root,"home"), filepath.Join(root,"tmp")} {
++		if err := checkMagiskDirectory(root, path, uid, true); err != nil { return err }
++	}
++	if statedir != "" {
++		if err := checkMagiskDirectory(root, statedir, uid, false); err != nil { return err }
++	}
++	// No remote/provider state stores in the root-only module except explicit
++	// in-memory ephemeral operation. TPM-prefixed paths are checked by caller.
++	if state != "mem:" {
++		if err := checkMagiskStateFile(root, state, uid); err != nil { return err }
++		if state == socket { return errors.New("Magisk state and socket paths coincide") }
++	}
++	if err := checkMagiskFileParent(root, socket, uid); err != nil { return err }
++	// The upstream daemon uses VarRoot/certs and VarRoot/files, including
++	// pre-existing certificate keys and partially received Taildrop files.
++	// Validate these managed trees; do not scan user-managed SSH home or tmp.
++	varRoot := statedir
++	if varRoot == "" && strings.EqualFold(filepath.Base(filepath.Dir(state)), "tailscale") {
++		varRoot = filepath.Dir(state)
++	}
++	if varRoot != "" {
++		for _, name := range []string{"certs", "files"} {
++			if err := checkMagiskManagedTree(filepath.Join(varRoot, name), uid); err != nil { return err }
++		}
++	}
++	return nil
++}
++
++func checkMagiskManagedTree(path string, uid uint32) error {
++	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) { return nil } else if err != nil { return err }
++	return filepath.WalkDir(path, func(p string, d fs.DirEntry, walkErr error) error {
++		if walkErr != nil { return walkErr }
++		info, err := d.Info()
++		if err != nil { return err }
++		st, ok := info.Sys().(*syscall.Stat_t)
++		if !ok || st.Uid != uid || info.Mode().Perm()&022 != 0 ||
++			info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 ||
++			(!info.IsDir() && (!info.Mode().IsRegular() || st.Nlink != 1)) ||
++			(p == path && !info.IsDir()) {
++			return fmt.Errorf("unsafe managed Magisk storage entry %q", p)
++		}
++		return nil
++	})
++}
++
++// Called only under the fixed lifecycle flock. The parent is private even
++// before chmod; no generic Linux permission widening or arbitrary unlink.
++func listenMagiskSocket(root, path string, uid uint32) (net.Listener, error) {
++	if err := checkMagiskFileParent(root, path, uid); err != nil { return nil, err }
++	if err := checkInactiveLocalSocket(path); err != nil { return nil, err }
++	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) { return nil, err }
++	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name:path, Net:"unix"})
++	if err != nil { return nil, err }
++	if err := os.Chmod(path, 0600); err != nil {
++		ln.Close()
++		return nil, err
++	}
++	return ln, nil
++}
++
++func magiskListenLocalAPI(path string) (net.Listener, error) {
++	return listenMagiskSocket(magiskLifecycleDir, path, 0)
++}
+diff --git a/cmd/tailscaled/magisk_storage_linux_test.go b/cmd/tailscaled/magisk_storage_linux_test.go
+new file mode 100644
+index 0000000..baa376f
+--- /dev/null
++++ b/cmd/tailscaled/magisk_storage_linux_test.go
+@@ -0,0 +1,73 @@
++//go:build linux && !android
++
++package main
++
++import (
++	"net"
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestMagiskStoragePrivatePaths(t *testing.T) {
++	root := t.TempDir()
++	uid := uint32(os.Geteuid())
++	for _, name := range []string{"home","tmp","run"} {
++		if err := os.Mkdir(filepath.Join(root,name),0700); err != nil { t.Fatal(err) }
++	}
++	state := filepath.Join(root,"tailscaled.state")
++	socket := filepath.Join(root,"run","tailscaled.sock")
++	if err := validateMagiskStorage(root,root,state,socket,uid); err != nil { t.Fatal(err) }
++	if err := validateMagiskStorage(root,root,"mem:",socket,uid); err != nil { t.Fatal(err) }
++	for _, path := range []string{"relative","/tmp/outside",root+"/../outside",root+"/run/../state"} {
++		if validateMagiskStorage(root,root,path,socket,uid) == nil { t.Errorf("unsafe state path %q",path) }
++		if validateMagiskStorage(root,root,state,path,uid) == nil { t.Errorf("unsafe socket path %q",path) }
++	}
++	if err := os.WriteFile(state,nil,0600); err != nil { t.Fatal(err) }
++	if err := validateMagiskStorage(root,root,state,socket,uid); err != nil { t.Fatal(err) }
++	alias := filepath.Join(root,"alias")
++	if err := os.Link(state,alias); err != nil { t.Fatal(err) }
++	if validateMagiskStorage(root,root,state,socket,uid) == nil { t.Fatal("accepted hard-linked state") }
++	if err := os.Remove(alias); err != nil { t.Fatal(err) }
++	if err := os.Chmod(state,0660); err != nil { t.Fatal(err) }
++	if validateMagiskStorage(root,root,state,socket,uid) == nil { t.Fatal("accepted writable state") }
++	if err := os.Remove(state); err != nil { t.Fatal(err) }
++	if err := os.Symlink(filepath.Join(root,"home"),state); err != nil { t.Fatal(err) }
++	if validateMagiskStorage(root,root,state,socket,uid) == nil { t.Fatal("accepted symlink state") }
++	if err := os.Symlink(filepath.Join(root,"run"),alias); err != nil { t.Fatal(err) }
++	if validateMagiskStorage(root,root,"mem:",filepath.Join(alias,"socket"),uid) == nil { t.Fatal("accepted symlink parent") }
++	certs := filepath.Join(root,"certs")
++	if err := os.Mkdir(certs,0700); err != nil { t.Fatal(err) }
++	if err := os.Symlink(filepath.Join(root,"home"),filepath.Join(certs,"bad")); err != nil { t.Fatal(err) }
++	if validateMagiskStorage(root,root,"mem:",socket,uid) == nil { t.Fatal("accepted symlink in certificate store") }
++	if err := os.Remove(filepath.Join(certs,"bad")); err != nil { t.Fatal(err) }
++	if err := os.Chmod(filepath.Join(root,"run"),0770); err != nil { t.Fatal(err) }
++	if validateMagiskStorage(root,root,"mem:",socket,uid) == nil { t.Fatal("accepted writable parent") }
++}
++
++func TestMagiskStorageLocalAPISocket(t *testing.T) {
++	// Short pathname: Unix sockets have a kernel pathname size limit.
++	root, err := os.MkdirTemp("", "ts-api-")
++	if err != nil { t.Fatal(err) }
++	defer os.RemoveAll(root)
++	uid := uint32(os.Geteuid())
++	path := filepath.Join(root,"api.sock")
++	ln, err := listenMagiskSocket(root,path,uid)
++	if err != nil { t.Fatal(err) }
++	defer ln.Close()
++	info, err := os.Lstat(path)
++	if err != nil { t.Fatal(err) }
++	if info.Mode().Perm() != 0600 || info.Mode()&os.ModeSocket == 0 { t.Fatalf("unexpected socket mode %v",info.Mode()) }
++	c, err := net.Dial("unix",path)
++	if err != nil { t.Fatal(err) }
++	c.Close()
++	if other, err := listenMagiskSocket(root,path,uid); err == nil { other.Close(); t.Fatal("replaced live socket") }
++	ln.(*net.UnixListener).SetUnlinkOnClose(false)
++	if err := ln.Close(); err != nil { t.Fatal(err) }
++	replaced, err := listenMagiskSocket(root,path,uid)
++	if err != nil { t.Fatalf("could not replace stale socket: %v",err) }
++	if err := replaced.Close(); err != nil { t.Fatal(err) }
++	if err := os.WriteFile(path,[]byte("keep"),0600); err != nil { t.Fatal(err) }
++	if other, err := listenMagiskSocket(root,path,uid); err == nil { other.Close(); t.Fatal("replaced regular file") }
++	if b,err := os.ReadFile(path); err != nil || string(b)!="keep" { t.Fatalf("file changed: %s %v",b,err) }
++}
+diff --git a/cmd/tailscaled/tailscaled.go b/cmd/tailscaled/tailscaled.go
+index e4eef08..62ed11d 100644
+--- a/cmd/tailscaled/tailscaled.go
++++ b/cmd/tailscaled/tailscaled.go
+@@ -321,8 +321,12 @@ store state on filesystem.`)
+ 			d := paths.DefaultTailscaledStateDir()
+ 			if d != "" {
+ 				args.statedir = d
+-				if err := os.MkdirAll(d, 0700); err != nil {
+-					log.Fatalf("failed to create state directory: %v", err)
++				// Magisk preparation must validate the ancestry before creating
++				// anything; the module has already prepared this directory.
++				if runtime.GOOS != "linux" {
++					if err := os.MkdirAll(d, 0700); err != nil {
++						log.Fatalf("failed to create state directory: %v", err)
++					}
+ 				}
+ 			}
+ 		} else {
+@@ -635,6 +639,9 @@ var sigPipe os.Signal // set by sigpipe.go
+ // logID may be the zero value if logging is not in use.
+ func startIPNServer(ctx context.Context, logf logger.Logf, logID logid.PublicID, sys *tsd.System) error {
+ 	listen := safesocket.Listen
++	if runtime.GOOS == "linux" {
++		listen = magiskListenLocalAPI
++	}
+ 	if runtime.GOOS == "windows" && args.windowsMode == tsconst.WindowsModeDev {
+ 		// The developer's pipe is owned by and open only to the developer,
+ 		// which lets their CLI tell it apart from another user's pipe of
+diff --git a/ipn/ipnserver/magisk_localapi_peer_test.go b/ipn/ipnserver/magisk_localapi_peer_test.go
+new file mode 100644
+index 0000000..0813d90
+--- /dev/null
++++ b/ipn/ipnserver/magisk_localapi_peer_test.go
+@@ -0,0 +1,95 @@
++//go:build linux && !android
++
++package ipnserver
++
++import (
++	"context"
++	"fmt"
++	"net"
++	"net/http"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"syscall"
++	"testing"
++	"time"
++
++	"tailscale.com/types/logger"
++)
++
++// CONNECT returns 405 for authenticated Linux peers before touching the
++// backend, and 401 for unauthenticated peers. Exercise the actual HTTP gate
++// with the same kernel credential extraction used by Server.Run.
++func magiskPeerHTTPStatus(path string) (int, error) {
++	tr := &http.Transport{
++		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
++			return (&net.Dialer{}).DialContext(ctx, "unix", path)
++		},
++		DisableKeepAlives: true,
++	}
++	defer tr.CloseIdleConnections()
++	c := &http.Client{Transport: tr, Timeout: 5*time.Second}
++	req, err := http.NewRequest(http.MethodConnect, "http://local-tailscaled/", nil)
++	if err != nil { return 0, err }
++	req.Header.Set("X-UID", "0")
++	resp, err := c.Do(req)
++	if err != nil { return 0, err }
++	defer resp.Body.Close()
++	return resp.StatusCode, nil
++}
++
++func TestMagiskLocalAPIRealUnixPeers(t *testing.T) {
++	// Widen the fixture intentionally so non-root can reach the application
++	// gate. The production listener's 0600 mode is tested separately.
++	tempRoot := os.TempDir()
++	if os.Geteuid() == 0 { tempRoot = "/tmp" }
++	dir, err := os.MkdirTemp(tempRoot, "ts-peer-")
++	if err != nil { t.Fatal(err) }
++	defer os.RemoveAll(dir)
++	if err := os.Chmod(dir, 0755); err != nil { t.Fatal(err) }
++	path := filepath.Join(dir, "api.sock")
++	ln, err := net.Listen("unix", path)
++	if err != nil { t.Fatal(err) }
++	defer ln.Close()
++	if err := os.Chmod(path, 0666); err != nil { t.Fatal(err) }
++	s := new(Server)
++	h := &http.Server{
++		Handler: http.HandlerFunc(s.serveHTTP),
++		ConnContext: func(ctx context.Context,c net.Conn) context.Context {
++			return contextWithActor(ctx, logger.Discard, c)
++		},
++	}
++	done := make(chan error, 1)
++	go func(){ done <- h.Serve(ln) }()
++	defer func(){ h.Close(); <-done }()
++	want := http.StatusUnauthorized
++	if os.Geteuid() == 0 { want = http.StatusMethodNotAllowed }
++	if status,err := magiskPeerHTTPStatus(path); err != nil || status != want {
++		t.Fatalf("actual UID %d: HTTP %d, want %d: %v",os.Geteuid(),status,want,err)
++	}
++	if os.Geteuid() != 0 {
++		t.Log("non-root peer verified; privileged CI invocation also checks root and a second UID")
++		return
++	}
++	// Exercise a distinct actual non-root kernel credential, not a mock or
++	// spoofable request header. The same binary runs in the CI host as root.
++	ctx,cancel := context.WithTimeout(context.Background(), 15*time.Second)
++	defer cancel()
++	exe, err := os.Executable()
++	if err != nil { t.Fatal(err) }
++	cmd := exec.CommandContext(ctx,exe,"-test.run=^TestMagiskLocalAPIRealPeerChild$")
++	cmd.Env = append(os.Environ(), "MAGISK_PEER_TEST_SOCKET="+path)
++	cmd.SysProcAttr = &syscall.SysProcAttr{Credential:&syscall.Credential{Uid:65534,Gid:65534}}
++	if out,err := cmd.CombinedOutput(); err != nil { t.Fatalf("non-root peer: %v: %s",err,out) }
++}
++
++func TestMagiskLocalAPIRealPeerChild(t *testing.T) {
++	path := os.Getenv("MAGISK_PEER_TEST_SOCKET")
++	if path == "" { return }
++	if os.Getuid() != 65534 || os.Geteuid() != 65534 {
++		t.Fatal(fmt.Errorf("unexpected child credentials %d/%d",os.Getuid(),os.Geteuid()))
++	}
++	if status,err := magiskPeerHTTPStatus(path); err != nil || status != http.StatusUnauthorized {
++		t.Fatalf("actual non-root UID: HTTP %d: %v",status,err)
++	}
++}
+diff --git a/ssh/tailssh/identity_magisk.go b/ssh/tailssh/identity_magisk.go
+new file mode 100644
+index 0000000..57931da
+--- /dev/null
++++ b/ssh/tailssh/identity_magisk.go
+@@ -0,0 +1,56 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build (linux && !android) || (darwin && !ios) || freebsd || openbsd
++
++package tailssh
++
++import (
++	"errors"
++	"os"
++	"slices"
++	"strings"
++	"syscall"
++)
++
++func validateMagiskSSHIdentity(ia incubatorArgs, uid, euid int) error {
++	if uid != 0 || euid != 0 || ia.uid != 0 || ia.gid != 0 ||
++		ia.localUser != "root" || ia.homeDir != "/data/adb/tailscale/home" ||
++		ia.loginShell != "/system/bin/sh" || !slices.Equal(ia.gids, []int{0}) {
++		return errors.New("invalid Magisk SSH identity")
++	}
++	return nil
++}
++
++func validateMagiskSSHHome(path string) error {
++	info, err := os.Lstat(path)
++	if err != nil { return err }
++	st, ok := info.Sys().(*syscall.Stat_t)
++	if !ok || !info.IsDir() || st.Uid != 0 || st.Gid != 0 ||
++		info.Mode().Perm() != 0700 || info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
++		return errors.New("unsafe Magisk SSH home")
++	}
++	return nil
++}
++
++// Explicit SendEnv may pass application variables but may not replace the
++// fixed Android session identity, executable search paths or runtime roots.
++func magiskForwardedEnvAllowed(kv string) bool {
++	k, _, ok := strings.Cut(kv, "=")
++	if !ok || k == "" || strings.ContainsRune(kv, 0) { return false }
++	if clientDerivedEnvKey(k) { return acceptEnvPair(kv) }
++	for i, c := range k {
++		if !(c == '_' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || i > 0 && c >= '0' && c <= '9') {
++			return false
++		}
++	}
++	k = strings.ToUpper(k)
++	switch k {
++	case "HOME", "USER", "LOGNAME", "SHELL", "PATH", "TMPDIR", "TMP", "TEMP", "ENV", "BASH_ENV", "IFS", "CDPATH":
++		return false
++	}
++	for _, prefix := range []string{"ANDROID_", "SSH_", "LD_", "DYLD_", "BASH_FUNC_"} {
++		if strings.HasPrefix(k, prefix) { return false }
++	}
++	return !isDangerousEnvVar(k) && !forbiddenEnvKey(k)
++}
+diff --git a/ssh/tailssh/identity_magisk_test.go b/ssh/tailssh/identity_magisk_test.go
+new file mode 100644
+index 0000000..4ae77bc
+--- /dev/null
++++ b/ssh/tailssh/identity_magisk_test.go
+@@ -0,0 +1,35 @@
++//go:build linux && !android
++
++package tailssh
++
++import "testing"
++
++func TestMagiskAndroidSSHIdentity(t *testing.T) {
++	valid := incubatorArgs{localUser:"root", uid:0, gid:0, gids:[]int{0}, homeDir:"/data/adb/tailscale/home", loginShell:"/system/bin/sh"}
++	if err := validateMagiskSSHIdentity(valid, 0, 0); err != nil { t.Fatal(err) }
++	for _, change := range []func(*incubatorArgs){
++		func(a *incubatorArgs){ a.localUser="shell" },
++		func(a *incubatorArgs){ a.uid=2000 },
++		func(a *incubatorArgs){ a.gid=2000 },
++		func(a *incubatorArgs){ a.gids=nil },
++		func(a *incubatorArgs){ a.gids=[]int{0,2000} },
++		func(a *incubatorArgs){ a.homeDir="/" },
++		func(a *incubatorArgs){ a.loginShell="/bin/sh" },
++	} {
++		a := valid
++		change(&a)
++		if validateMagiskSSHIdentity(a, 0, 0) == nil { t.Fatalf("accepted %+v", a) }
++	}
++	if validateMagiskSSHIdentity(valid, 2000, 0) == nil || validateMagiskSSHIdentity(valid, 0, 2000) == nil {
++		t.Fatal("accepted non-root process")
++	}
++}
++
++func TestMagiskAndroidSSHForwardedEnvironment(t *testing.T) {
++	for _, kv := range []string{"PATH=/tmp", "HOME=/tmp", "SHELL=/tmp", "ANDROID_ROOT=/tmp", "TMPDIR=/tmp", "LD_PRELOAD=/tmp/a", "BASH_ENV=/tmp/a", "SSH_AUTH_SOCK=/tmp/a", "LC_ALL=/tmp", "TERM=/tmp", "X,Y=1", "X=bad\x00"} {
++		if magiskForwardedEnvAllowed(kv) { t.Errorf("accepted %q", kv) }
++	}
++	for _, kv := range []string{"TERM=xterm-256color", "LC_ALL=C", "LANG=en_US.UTF-8", "APPLICATION_SETTING=yes"} {
++		if !magiskForwardedEnvAllowed(kv) { t.Errorf("rejected %q", kv) }
++	}
++}
+diff --git a/ssh/tailssh/incubator.go b/ssh/tailssh/incubator.go
+index 4111644..a32d11d 100644
+--- a/ssh/tailssh/incubator.go
++++ b/ssh/tailssh/incubator.go
+@@ -42,6 +42,7 @@ import (
+ 	"tailscale.com/hostinfo"
+ 	"tailscale.com/tailcfg/nodecap"
+ 	"tailscale.com/types/logger"
++	"tailscale.com/util/osuser"
+ 	"tailscale.com/version/distro"
+ )
+ 
+@@ -160,6 +161,18 @@ func (ss *sshSession) newIncubatorCommand(logf logger.Logf) (cmd *exec.Cmd, forw
+ 		panic(fmt.Sprintf("unexpected subsystem: %v", ss.Subsystem()))
+ 	}
+ 
++	if osuser.IsMagiskAndroid() {
++		lu := ss.conn.localUser
++		if lu == nil || os.Getuid() != 0 || os.Geteuid() != 0 ||
++			lu.Username != "root" || lu.Uid != "0" || lu.Gid != "0" ||
++			lu.HomeDir != "/data/adb/tailscale/home" || lu.LoginShell() != "/system/bin/sh" ||
++			!slices.Equal(ss.conn.userGroupIDs, []string{"0"}) {
++			return nil, nil, errors.New("invalid Magisk SSH identity")
++		}
++		if ss.conn.srv.tailscaledPath == "" {
++			return nil, nil, errors.New("Magisk SSH requires an incubator")
++		}
++	}
+ 	if ss.conn.srv.tailscaledPath == "" {
+ 		if isSFTP {
+ 			// SFTP relies on the embedded Go-based SFTP server in tailscaled,
+@@ -273,6 +286,9 @@ func (ss *sshSession) newIncubatorCommand(logf logger.Logf) (cmd *exec.Cmd, forw
+ 			return nil, nil, err
+ 		}
+ 
++		if osuser.IsMagiskAndroid() {
++			env = slices.DeleteFunc(env, func(kv string) bool { return !magiskForwardedEnvAllowed(kv) })
++		}
+ 		if len(env) > 0 {
+ 			// The accepted environment may contain secrets, so it is communicated through a fd
+ 			// created by the caller, never the argv or the child's environment.
+@@ -401,7 +417,8 @@ func (ia *incubatorArgs) loadForwardedEnv() error {
+ 	// child-side: old parents may not have filtered these.
+ 	pairs = slices.DeleteFunc(pairs, func(kv string) bool {
+ 		k, _, ok := strings.Cut(kv, "=")
+-		return !ok || isDangerousEnvVar(k) || forbiddenEnvKey(k) || strings.Contains(kv, "\x00")
++		return !ok || isDangerousEnvVar(k) || forbiddenEnvKey(k) || strings.Contains(kv, "\x00") ||
++			(osuser.IsMagiskAndroid() && !magiskForwardedEnvAllowed(kv))
+ 	})
+ 	ia.forwardedEnv = pairs
+ 	return nil
+@@ -466,6 +483,11 @@ func beIncubator(args []string) error {
+ 	if err != nil {
+ 		return err
+ 	}
++	if osuser.IsMagiskAndroid() {
++		if err := validateMagiskSSHIdentity(ia, os.Getuid(), os.Geteuid()); err != nil {
++			return err
++		}
++	}
+ 	if ia.encodedEnv != "" {
+ 		log.Printf("WARNING: tailscaled be-child: accepted SSH environment variables were passed via the deprecated --encoded-env flag; " +
+ 			"the running tailscaled is outdated. Update tailscaled to the latest version and restart for the latest security fixes.")
+@@ -526,9 +548,10 @@ func handleInProcess(dlogf logger.Logf, ia incubatorArgs) error {
+ func handleSFTPInProcess(dlogf logger.Logf, ia incubatorArgs) error {
+ 	dlogf("handling sftp")
+ 
+-	sessionCloser := maybeStartLoginSession(dlogf, ia)
+-	if sessionCloser != nil {
+-		defer sessionCloser()
++	if !osuser.IsMagiskAndroid() {
++		if sessionCloser := maybeStartLoginSession(dlogf, ia); sessionCloser != nil {
++			defer sessionCloser()
++		}
+ 	}
+ 
+ 	if err := dropPrivileges(dlogf, ia); err != nil {
+@@ -552,7 +575,7 @@ func handleSFTPInProcess(dlogf logger.Logf, ia incubatorArgs) error {
+ // See http://github.com/tailscale/tailscale/issues/4908.
+ func shouldAttemptLoginShell(dlogf logger.Logf, ia incubatorArgs) bool {
+ 	// Magisk already runs as root; Android login/su are not Linux PAM tools.
+-	if runtime.GOOS == "linux" && ia.loginShell == "/system/bin/sh" {
++	if osuser.IsMagiskAndroid() || (runtime.GOOS == "linux" && ia.loginShell == "/system/bin/sh") {
+ 		return false
+ 	}
+ 	if ia.forceV1Behavior && ia.isSFTP {
+@@ -728,9 +751,10 @@ func suProbeCmd(ia incubatorArgs, su string) *exec.Cmd {
+ // specified values, and then launches the requested `--cmd` in the user's
+ // login shell.
+ func handleSSHInProcess(dlogf logger.Logf, ia incubatorArgs) error {
+-	sessionCloser := maybeStartLoginSession(dlogf, ia)
+-	if sessionCloser != nil {
+-		defer sessionCloser()
++	if !osuser.IsMagiskAndroid() {
++		if sessionCloser := maybeStartLoginSession(dlogf, ia); sessionCloser != nil {
++			defer sessionCloser()
++		}
+ 	}
+ 
+ 	if err := dropPrivileges(dlogf, ia); err != nil {
+@@ -796,7 +820,24 @@ const (
+ // dropPrivileges calls doDropPrivileges with uid, gid, and gids from the given
+ // incubatorArgs.
+ func dropPrivileges(dlogf logger.Logf, ia incubatorArgs) error {
+-	return doDropPrivileges(dlogf, ia.uid, ia.gid, ia.gids, ia.homeDir)
++	if !osuser.IsMagiskAndroid() {
++		return doDropPrivileges(dlogf, ia.uid, ia.gid, ia.gids, ia.homeDir)
++	}
++	if err := validateMagiskSSHIdentity(ia, os.Getuid(), os.Geteuid()); err != nil {
++		return err
++	}
++	if err := validateMagiskSSHHome(ia.homeDir); err != nil {
++		return err
++	}
++	if err := doDropPrivileges(dlogf, ia.uid, ia.gid, ia.gids, ia.homeDir); err != nil {
++		return err
++	}
++	groups, err := os.Getgroups()
++	if err != nil || !slices.Equal(groups, []int{0}) || os.Getegid() != 0 || os.Geteuid() != 0 {
++		return errors.New("Magisk SSH failed to establish root identity and groups")
++	}
++	// Unlike Linux/NFS accounts, Magisk must not silently fall back to /.
++	return os.Chdir(ia.homeDir)
+ }
+ 
+ // doDropPrivileges contains all the logic for dropping privileges to a different
+@@ -1329,7 +1370,7 @@ func (ss *sshSession) startWithStdPipes(envFile *os.File) (err error) {
+ }
+ 
+ func envForUser(u *userMeta) []string {
+-	return []string{
++	env := []string{
+ 		fmt.Sprintf("SHELL=%s", u.LoginShell()),
+ 		fmt.Sprintf("USER=%s", u.Username),
+ 		// Some systems require $LOGNAME. Just like OpenSSH sshd, set it to the
+@@ -1338,6 +1379,23 @@ func envForUser(u *userMeta) []string {
+ 		fmt.Sprintf("HOME=%s", u.HomeDir),
+ 		fmt.Sprintf("PATH=%s", defaultPathForUser(u)),
+ 	}
++	if osuser.IsMagiskAndroid() || (runtime.GOOS == "linux" && u.HomeDir == "/data/adb/tailscale/home") {
++		env = append(env, "ANDROID_ROOT=/system", "ANDROID_DATA=/data", "TMPDIR=/data/adb/tailscale/tmp")
++		// APEX layouts differ by Android version; only supply roots that
++		// exist rather than exporting nonexistent directories on older OSes.
++		for _, kv := range []string{
++			"ANDROID_RUNTIME_ROOT=/apex/com.android.runtime",
++			"ANDROID_TZDATA_ROOT=/apex/com.android.tzdata",
++			"ANDROID_I18N_ROOT=/apex/com.android.i18n",
++			"ANDROID_ART_ROOT=/apex/com.android.art",
++		} {
++			_, path, _ := strings.Cut(kv, "=")
++			if info, err := os.Stat(path); err == nil && info.IsDir() {
++				env = append(env, kv)
++			}
++		}
++	}
++	return env
+ }
+ 
+ // updateStringInSlice mutates ss to change the first occurrence of a
+diff --git a/ssh/tailssh/user_unix.go b/ssh/tailssh/user_unix.go
+index 07d06c1..b95d344 100644
+--- a/ssh/tailssh/user_unix.go
++++ b/ssh/tailssh/user_unix.go
+@@ -24,8 +24,8 @@ import (
+ 
+ // GroupIds returns the list of group IDs that the user is a member of.
+ func (u *userMeta) GroupIds() ([]string, error) {
+-	if u.HomeDir == "/data/adb/tailscale/home" {
+-		if u.Username != "root" || u.Uid != "0" || u.Gid != "0" {
++	if osuser.IsMagiskAndroid() || u.HomeDir == "/data/adb/tailscale/home" {
++		if u.Username != "root" || u.Uid != "0" || u.Gid != "0" || u.HomeDir != "/data/adb/tailscale/home" {
+ 			return nil, &os.PathError{Op: "resolve Magisk groups", Path: u.HomeDir, Err: os.ErrPermission}
+ 		}
+ 		// Do not inherit the daemon's supplementary Android groups.
+@@ -87,7 +87,7 @@ func (u *userMeta) LoginShell() string {
+ var defaultPathTmpl = envknob.RegisterString("TAILSCALE_SSH_DEFAULT_PATH")
+ 
+ func defaultPathForUser(u *userMeta) string {
+-	if runtime.GOOS == "linux" && u.HomeDir == "/data/adb/tailscale/home" {
++	if osuser.IsMagiskAndroid() || (runtime.GOOS == "linux" && u.HomeDir == "/data/adb/tailscale/home") {
+ 		return magiskSSHPath(os.ReadFile)
+ 	}
+ 	if s := defaultPathTmpl(); s != "" {
+diff --git a/util/osuser/user.go b/util/osuser/user.go
+index b4f39f7..52eb596 100644
+--- a/util/osuser/user.go
++++ b/util/osuser/user.go
+@@ -55,18 +55,31 @@ func LookupByUsername(username string) (*user.User, error) {
+ // lookupStd is either user.Lookup or user.LookupId.
+ type lookupStd func(string) (*user.User, error)
+ 
+-// magiskStateDir is the protected state directory used by the Android module.
+-// The Linux-targeted binary cannot use runtime.GOOS to identify Android.
+-var magiskStateDir = "/data/adb/tailscale"
++// Identify the Android platform independently of the install/state directory.
++// Cache the decision for this process so account policy cannot change midway
++// through a session. Native Android builds retain their upstream lookup path.
++var magiskAndroid = sync.OnceValue(func() bool {
++	return detectMagiskAndroid(runtime.GOOS, os.Stat)
++})
++
++func detectMagiskAndroid(goos string, stat func(string) (os.FileInfo, error)) bool {
++	if goos != "linux" {
++		return false
++	}
++	for _, path := range []string{"/dev/__properties__", "/system/bin/netd", "/system/bin/sh"} {
++		if _, err := stat(path); err == nil || !os.IsNotExist(err) {
++			return true
++		}
++	}
++	return false
++}
++
++// IsMagiskAndroid reports whether this Linux-targeted process runs on Android.
++func IsMagiskAndroid() bool { return magiskAndroid() }
+ 
+ func lookupAndroidOrStandard(key string, byUID bool, std lookupStd, wantShell bool) (*user.User, string, error) {
+-	if info, err := os.Stat(magiskStateDir); err == nil {
+-		if !info.IsDir() {
+-			return nil, "", fmt.Errorf("invalid Magisk state directory")
+-		}
++	if IsMagiskAndroid() {
+ 		return lookupAndroidRoot(key, byUID, wantShell)
+-	} else if !os.IsNotExist(err) {
+-		return nil, "", fmt.Errorf("detect Magisk state directory: %w", err)
+ 	}
+ 	return lookup(key, std, wantShell)
+ }
+diff --git a/util/osuser/user_magisk_test.go b/util/osuser/user_magisk_test.go
+index f20c20c..bf19c7b 100644
+--- a/util/osuser/user_magisk_test.go
++++ b/util/osuser/user_magisk_test.go
+@@ -6,14 +6,13 @@ package osuser
+ import (
+ 	"os"
+ 	"os/user"
+-	"path/filepath"
+ 	"testing"
+ )
+ 
+ func TestMagiskAndroidRootLookup(t *testing.T) {
+-	old := magiskStateDir
+-	t.Cleanup(func() { magiskStateDir = old })
+-	magiskStateDir = t.TempDir()
++	old := magiskAndroid
++	t.Cleanup(func() { magiskAndroid = old })
++	magiskAndroid = func() bool { return true }
+ 
+ 	withoutShell := func(f func(string) (*user.User, error)) func(string) (*user.User, string, error) {
+ 		return func(s string) (*user.User, string, error) {
+@@ -52,9 +51,9 @@ func TestMagiskAndroidRootLookup(t *testing.T) {
+ }
+ 
+ func TestMagiskAndroidPreservesStandardLookup(t *testing.T) {
+-	old := magiskStateDir
+-	t.Cleanup(func() { magiskStateDir = old })
+-	magiskStateDir = filepath.Join(t.TempDir(), "missing")
++	old := magiskAndroid
++	t.Cleanup(func() { magiskAndroid = old })
++	magiskAndroid = func() bool { return false }
+ 
+ 	want := &user.User{Uid: "1234", Gid: "1234", Username: "guest"}
+ 	std := func(key string) (*user.User, error) {
+@@ -69,18 +68,21 @@ func TestMagiskAndroidPreservesStandardLookup(t *testing.T) {
+ 	}
+ }
+ 
+-func TestMagiskAndroidInvalidStatePath(t *testing.T) {
+-	old := magiskStateDir
+-	t.Cleanup(func() { magiskStateDir = old })
+-	magiskStateDir = filepath.Join(t.TempDir(), "file")
+-	if err := os.WriteFile(magiskStateDir, nil, 0600); err != nil {
+-		t.Fatal(err)
+-	}
+-	std := func(string) (*user.User, error) {
+-		t.Fatal("unexpected standard lookup")
+-		return nil, nil
+-	}
+-	if u, shell, err := lookupAndroidOrStandard("root", false, std, true); err == nil || u != nil || shell != "" {
+-		t.Fatalf("invalid state path returned user=%+v shell=%q err=%v", u, shell, err)
++func TestMagiskAndroidDetection(t *testing.T) {
++	for _, tc := range []struct { goos, present string; err error; want bool }{
++		{"linux", "", os.ErrNotExist, false},
++		{"linux", "/dev/__properties__", nil, true},
++		{"linux", "/system/bin/netd", nil, true},
++		{"linux", "/system/bin/sh", nil, true},
++		{"linux", "/dev/__properties__", os.ErrPermission, true},
++		{"android", "/dev/__properties__", nil, false},
++		{"darwin", "/system/bin/sh", nil, false},
++	} {
++		got := detectMagiskAndroid(tc.goos, func(path string) (os.FileInfo, error) {
++			if path == tc.present { return nil, tc.err }
++			if path == "/data/adb/tailscale" { t.Fatal("state directory must not select account policy") }
++			return nil, os.ErrNotExist
++		})
++		if got != tc.want { t.Fatalf("%+v: got %v", tc, got) }
+ 	}
+ }

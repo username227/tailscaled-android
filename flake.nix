@@ -10,6 +10,7 @@
 
       tailscaled = pkgs.pkgsStatic.tailscale.overrideAttrs (prev: {
         name = "tailscaled-android";
+        outputs = (prev.outputs or [ "out" ]) ++ [ "magiskTests" ];
         patches = (prev.patches or [ ]) ++ [
           ./patches/0001-linuxfw-relocate-fwmark-bits-for-netd.patch
           ./patches/0002-router-single-inverted-fwmark-ip-rule.patch
@@ -27,6 +28,7 @@
           ./patches/0014-magisk-daemon-lifecycle.patch
           ./patches/0015-reuse-upstream-android-dns-and-ca.patch
           ./patches/0016-magisk-firewall-routing-recovery.patch
+          ./patches/0017-magisk-ssh-localapi-security.patch
         ];
         patchFlags = [ "-p1" "--fuzz=0" ];
         # Apply only to the main build's copied vendor tree, preserving vendorHash.
@@ -57,7 +59,7 @@
           go test -count=1 -run '^(TestAddAndDeleteChains|TestAddAndDeleteHooks|TestAddAndDeleteBase|TestAddAndDelLoopbackRule|TestAddAndDelSNATRule|TestEnsureSNATForDst_ipt|TestAddAndDelCGNATRules|TestDelLoopbackRuleMissing)$' ./util/linuxfw
           go test -count=1 -run '^(TestBusyboxParseVersion|TestCIDRDiff|TestUpdateMagicsockPortChange|TestGetV6AvailableNilNFR|TestOrphanedAddrs)$' ./wgengine/router/osrouter
           go test -count=1 -run '^(TestRouterStates|TestRuleDeletedEvent|TestAddRemoveRules|TestSetSkipsNetfilterAddonsWhenSetupFails|TestSetRemovesOrphanedTailscaleAddrs|TestSetRemovesOrphanWithNetfilter|TestSetInstallsLoopbackRuleForExistingAddr|TestSetOrphanScanGatedByAddrChange|TestSetOrphanScanNotRetriedOnDuplicateLocalAddrs|TestSetKeepsNonTailscaleAddrs|TestSetSkipsV6OrphansWhenV6Unavailable|TestSetSkipsV6WhenInterfaceV6Unusable|TestSetSnapshotsV6Usable|TestCleanUpRemovesAllTailscaleAddrs|TestCleanUpRemovesV6OrphanWithoutNetfilter|TestCleanUpKeepsNearRangeAddrs|TestCleanUpOnlyTouchesTunInterface)$' ./wgengine/router/osrouter
-          go test -count=1 -run '^TestMagiskStorageFlags$' ./cmd/tailscaled
+          go test -count=1 -run '^TestMagiskStorage' ./cmd/tailscaled
           go test -count=1 -v -timeout=2m -run '^TestMagiskLifecycle' ./cmd/tailscaled ./wgengine/router/osrouter
           go test -count=1 -run '^TestMagiskSocketOverride$' ./cmd/tailscale/cli
           # Linux integration sessions otherwise use FHS paths absent in Nix.
@@ -89,6 +91,9 @@
           go test -count=1 -timeout=2m ./feature/androiddns
           go test -count=1 -run '^TestMagiskCA' ./feature/androidbin
           go test -count=1 -run '^TestMagiskLocalAPI' ./ipn/ipnserver
+          # Keep privileged test executables out of the shipped daemon/module.
+          mkdir -p "$magiskTests"
+          go test -c -o "$magiskTests/ipnserver.test" ./ipn/ipnserver
           runHook postCheck
         '';
         nativeBuildInputs = prev.nativeBuildInputs ++ [ pkgs.nukeReferences ];
