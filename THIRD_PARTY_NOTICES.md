@@ -22,14 +22,14 @@ MIT-licensed material remains available on those terms.
 
 Baseline: Nixpkgs revision `fdb172e03e6c52cf87946f380838e5ee65f4f856` in
 [flake.lock](flake.lock), with overrides and patches in [flake.nix](flake.nix)
-and [patches/](patches/). Versions below describe this baseline, not future
-automatically selected releases.
+and [patches/](patches/). Versions below describe the 1.106.7 candidate using this locked toolchain,
+not future automatically selected releases.
 
 | Component | License / attribution | Version and source |
 |---|---|---|
 | Original tailscaled-android project | MIT; Samuel Tam, 2026. [Original notice](LICENSES/MIT-Samuel-Tam.txt) | [Inherited project baseline](https://github.com/username227/tailscaled-android/tree/31dbccf5aeaee0f04ff71e7269e7ef7449108a04) |
-| Tailscale CLI and daemon (one multicall executable in the module) | BSD-3-Clause; Tailscale Inc & contributors. [Original license](LICENSES/BSD-3-Clause-Tailscale.txt) | [v1.104.7](https://github.com/tailscale/tailscale/tree/v1.104.7); [pinned recipe](https://github.com/NixOS/nixpkgs/blob/fdb172e03e6c52cf87946f380838e5ee65f4f856/pkgs/by-name/ta/tailscale/package.nix) |
-| Patched `github.com/tailscale/netlink` | Apache-2.0; upstream copyright notices in source. [Original license](LICENSES/Apache-2.0-Netlink.txt) | [4d49adab4de7](https://github.com/tailscale/netlink/tree/4d49adab4de7), as specified by Tailscale's [go.mod](https://github.com/tailscale/tailscale/blob/v1.104.7/go.mod); local vendor patches |
+| Tailscale CLI and daemon (one multicall executable in the module) | BSD-3-Clause; Tailscale Inc & contributors. [Original license](LICENSES/BSD-3-Clause-Tailscale.txt) | [v1.106.7](https://github.com/tailscale/tailscale/tree/v1.106.7); [candidate hash reference recipe](https://github.com/NixOS/nixpkgs/blob/11059ad89cac3bcc4be50a035eeceb52e0545eec/pkgs/by-name/ta/tailscale/package.nix) |
+| Patched `github.com/tailscale/netlink` | Apache-2.0; upstream copyright notices in source. [Original license](LICENSES/Apache-2.0-Netlink.txt) | [4d49adab4de7](https://github.com/tailscale/netlink/tree/4d49adab4de7), as specified by Tailscale's [go.mod](https://github.com/tailscale/tailscale/blob/v1.106.7/go.mod); local vendor patches |
 | Go runtime/standard library | BSD-3-Clause; The Go Authors. [License](LICENSES/BSD-3-Clause-Go.txt), [patent grant](LICENSES/Go-PATENTS.txt) | [go1.27.4](https://github.com/golang/go/tree/go1.27.4), compiler used by the current Tailscale build |
 | Magisk module installer (`module/META-INF/com/google/android/update-binary`) | GNU GPL v3; Magisk project and contributors. [GPL text](LICENSE) | [Magisk v31.0 installer](https://github.com/topjohnwu/Magisk/blob/v31.0/scripts/module_installer.sh); the copied script matches that version byte-for-byte. [Upstream license](https://github.com/topjohnwu/Magisk/blob/v31.0/LICENSE) |
 | iptables / ip6tables (`xtables-legacy-multi`) | GNU GPL v2 family; netfilter project and contributors. [GPL v2 text](LICENSES/GPL-2.0.txt) | [1.8.13 source archive](https://www.netfilter.org/projects/iptables/files/iptables-1.8.13.tar.xz); [pinned recipe](https://github.com/NixOS/nixpkgs/blob/fdb172e03e6c52cf87946f380838e5ee65f4f856/pkgs/by-name/ip/iptables/package.nix); local xtables lock configuration and pinned Nixpkgs patch |
@@ -49,9 +49,9 @@ linking with OpenSSL and xxHash. The current recipe builds statically;
 do not rely on that dynamic-link exception for static linking. Determine
 compatibility from the applicable library and rsync licenses.
 
-Tailscale publishes a version-specific [CLI/daemon dependency license index](https://github.com/tailscale/tailscale/blob/v1.104.7/licenses/tailscale.md), with links
+Tailscale publishes a version-specific [CLI/daemon dependency license index](https://github.com/tailscale/tailscale/blob/v1.106.7/licenses/tailscale.md), with links
 to the upstream notices. A verbatim reference copy is included as
-[LICENSES/Tailscale-v1.104.7-dependency-index.md](LICENSES/Tailscale-v1.104.7-dependency-index.md).
+[LICENSES/Tailscale-v1.106.7-dependency-index.md](LICENSES/Tailscale-v1.106.7-dependency-index.md).
 It lists MIT, BSD-2-Clause, BSD-3-Clause, Apache-2.0 and ISC dependencies,
 including platform-dependent packages. It is not a substitute for an
 inventory of this fork's exact static binary, and the separately verified

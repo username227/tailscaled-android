@@ -1,21 +1,12 @@
 {
   "schema": 1,
   "repository": "tailscale/tailscale",
-  "version": "1.104.7",
-  "tag": "v1.104.7",
-  "commit": "cbc74fe48ef1b1649f69a4d9a602319427e25102",
-  "sourceHash": "sha256-6bCZpWZY4IYF5Vz/a65naqAa83IIPvmk2yuqet317n8=",
-  "vendorHash": "sha256-IJ0m56UP0RyMBE5eQeQ082EMJZfvrgE37lfPHE2ujCA=",
-  "goModSha256": "ea7ea82e05faab2edf13ea0f5610505c4a7765fb27cdc0361d820a62633aa936",
-  "goSumSha256": "487d3c5349332b0592ac0c87ed7bfd3f7417defc70a6761e14864a48049da80e",
-  "basePatches": [
-    {
-      "commit": "ebbf2d1980466043b3a9a41cbd6d7e50ab2da02b",
-      "hash": "sha256-W5gdLkK+Es5boZ83psjGo4ELUWc/Y+uidVLDnNFvYIs="
-    },
-    {
-      "commit": "a6cffd0a6d11ef8aa3a0ca0ddc15879d0845605d",
-      "hash": "sha256-wzWVZQvH28cbmUxoXq4Qq4xD6eR/YgNbCTrySKQ2UDg="
-    }
-  ]
+  "version": "1.106.7",
+  "tag": "v1.106.7",
+  "commit": "d2641f8fb86254fe12d145ff57e6846603ef0257",
+  "sourceHash": "sha256-0fFPkP7hytkOu9AYaIQ+3AgLQ5Bxn+7mk3fOWh9bnlQ=",
+  "vendorHash": "sha256-PDsbDN69ydj47TglvkmNDVDIqYGZP3FRLUtTd4ou+kk=",
+  "goModSha256": "d9002a024fc6c0ae7c38e3e105df872140e32e1566432430801127cec6e67818",
+  "goSumSha256": "2e1fcbc8bfabbbd6a3eebd970aaf15de886f8e66a8140133b6a4078bb913740b",
+  "basePatches": []
 }

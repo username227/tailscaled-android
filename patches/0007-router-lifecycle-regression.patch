@@ -1,3 +1,6 @@
+diff --git a/cmd/tailscale/cli/magisk_socket_test.go b/cmd/tailscale/cli/magisk_socket_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..6bf665454f990414e388931177c8e71731ff5aaf
 --- /dev/null
 +++ b/cmd/tailscale/cli/magisk_socket_test.go
 @@ -0,0 +1,26 @@
@@ -27,6 +30,9 @@
 +		t.Fatalf("explicit socket was not selected exclusively: %q, %t", localClient.Socket, localClient.UseSocketOnly)
 +	}
 +}
+diff --git a/cmd/tailscaled/magisk_paths_test.go b/cmd/tailscaled/magisk_paths_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..ef3e63d65fe1559efffe0197062fd47c4eda3ba4
 --- /dev/null
 +++ b/cmd/tailscaled/magisk_paths_test.go
 @@ -0,0 +1,51 @@
@@ -81,9 +87,11 @@
 +		})
 +	}
 +}
+diff --git a/cmd/tailscaled/tailscaled.go b/cmd/tailscaled/tailscaled.go
+index 2df7ed8894944e6b84487182f63bf242e73cd9bc..103f2e19a5fb81543808213272d6883dd83e938d 100644
 --- a/cmd/tailscaled/tailscaled.go
 +++ b/cmd/tailscaled/tailscaled.go
-@@ -197,6 +197,13 @@
+@@ -197,6 +197,13 @@ func shouldRunCLI() bool {
  // started by hookOutboundProxyListen.
  type proxyStartFunc = func(logf logger.Logf, dialer *tsdial.Dialer)
  
@@ -97,7 +105,7 @@
  func main() {
  	envknob.PanicIfAnyEnvCheckedInInit()
  	if shouldRunCLI() {
-@@ -215,12 +222,10 @@
+@@ -215,12 +222,10 @@ func main() {
  	}
  	flag.StringVar(&args.tunname, "tun", defaultTunName(), `tunnel interface name; use "userspace-networking" (beta) to not use TUN`)
  	flag.Var(flagtype.PortValue(&args.port, defaultPort()), "port", "UDP port to listen on for WireGuard and peer-to-peer traffic; 0 means automatically select")
@@ -111,9 +119,11 @@
  	if runtime.GOOS == "windows" {
  		flag.Func("windows-mode", `how tailscaled is being run: "" (the default) is the Tailscale service or an administrator standing in for it, which must use the default --socket; "dev" is a developer running tailscaled by hand, which listens on \\.\pipe\tailscale-<user SID> by default and only accepts connections from that user`, func(s string) error {
  			args.windowsMode = tsconst.WindowsMode(s)
+diff --git a/wgengine/router/osrouter/router_linux.go b/wgengine/router/osrouter/router_linux.go
+index 431e0d27acf0b3ed67bff3c7d50a6532cd7423dc..cc69ac94dabf5f0bb65b0d1d62dcc49bade53f43 100644
 --- a/wgengine/router/osrouter/router_linux.go
 +++ b/wgengine/router/osrouter/router_linux.go
-@@ -77,6 +77,8 @@
+@@ -77,6 +77,8 @@ type linuxRouter struct {
  	ipRuleFixLimiter   *rate.Limiter
  
  	// Various feature checks for the network stack.
@@ -122,7 +132,7 @@
  	ipRuleAvailable bool     // whether kernel was built with IP_MULTIPLE_TABLES
  	fwmaskWorksLazy opt.Bool // whether we can use 'ip rule...fwmark <mark>/<mask>'; set lazily
  
-@@ -129,6 +131,19 @@
+@@ -129,6 +131,19 @@ func newUserspaceRouter(logf logger.Logf, tunDev tun.Device, netMon *netmon.Moni
  }
  
  func newUserspaceRouterAdvanced(logf logger.Logf, tunname string, netMon *netmon.Monitor, cmd commandRunner, health *health.Tracker, bus *eventbus.Bus) (router.Router, error) {
@@ -142,7 +152,7 @@
  	r := &linuxRouter{
  		logf:          logf,
  		tunname:       tunname,
-@@ -137,15 +152,17 @@
+@@ -137,15 +152,17 @@ func newUserspaceRouterAdvanced(logf logger.Logf, tunname string, netMon *netmon
  		health:        health,
  
  		cmd: cmd,
@@ -155,25 +165,24 @@
  	r.interfaceV6Usable = func() bool { return interfaceV6UsableForTun(r.tunname) }
 -	if r.useIPCommand() {
 -		return nil, errors.New("Android Magisk policy routing requires netlink; ip command fallback is disabled")
--	}
--	if _, err := (magiskNetlinkRules{}).list(unix.AF_INET); err != nil {
 +	if ops == nil {
 +		return nil, errors.New("Android Magisk policy routing backend missing")
-+	}
+ 	}
+-	if _, err := (magiskNetlinkRules{}).list(unix.AF_INET); err != nil {
 +	if _, err := ops.list(unix.AF_INET); err != nil {
  		return nil, fmt.Errorf("Android Magisk policy routing unavailable: %w", err)
  	}
  	r.ipRuleAvailable = true
-@@ -552,7 +569,7 @@
- 		// connmark restore in mangle/PREROUTING is ineffective — rp_filter
- 		// does its routing lookup with fwmark=0, ignoring the restored
+@@ -575,7 +592,7 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
  		// bypass mark, and drops reply packets as martians.
--		if err := writeSysctl("net.ipv4.conf.all.src_valid_mark", "1"); err != nil {
-+		if err := r.writeSysctl("net.ipv4.conf.all.src_valid_mark", "1"); err != nil {
+ 		if disableSrcValidMark() {
+ 			r.logf("skipping src_valid_mark sysctl (disabled via TS_DEBUG_DISABLE_SRC_VALID_MARK)")
+-		} else if err := writeSysctl("net.ipv4.conf.all.src_valid_mark", "1"); err != nil {
++		} else if err := r.writeSysctl("net.ipv4.conf.all.src_valid_mark", "1"); err != nil {
  			r.logf("warning: failed to enable src_valid_mark: %v", err)
  		}
  	case r.connmarkEnabled || r.connmarkDirty:
-@@ -1378,7 +1395,7 @@
+@@ -1401,7 +1418,7 @@ func (r *linuxRouter) enableIPForwarding() {
  		"net.ipv6.conf.all.forwarding": "1",
  	}
  	for k, v := range sysctls {
@@ -182,7 +191,7 @@
  			r.logf("warning: %v", k, v, err)
  			continue
  		}
-@@ -1558,10 +1575,10 @@
+@@ -1581,10 +1598,10 @@ func ipRules() []netlink.Rule { return baseIPRules }
  
  // justAddIPRules reconciles the tagged policy rule without deleting a healthy rule.
  func (r *linuxRouter) justAddIPRules() error {
@@ -195,7 +204,7 @@
  }
  
  
-@@ -1579,10 +1596,10 @@
+@@ -1602,10 +1619,10 @@ func (r *linuxRouter) delRoutes() error {
  // delIPRules removes the policy routing rules that avoid
  // tailscaled routing loops, if it exists.
  func (r *linuxRouter) delIPRules() error {
@@ -208,6 +217,8 @@
  }
  
  
+diff --git a/wgengine/router/osrouter/router_linux_test.go b/wgengine/router/osrouter/router_linux_test.go
+index 78efb2cbe0cc22dc7b5a83044921df2b73146ee5..b8c8d2103940c12496d5938534c3bc3e1ebf6b49 100644
 --- a/wgengine/router/osrouter/router_linux_test.go
 +++ b/wgengine/router/osrouter/router_linux_test.go
 @@ -10,17 +10,17 @@
@@ -249,7 +260,7 @@
  `
  	states := []struct {
  		name string
-@@ -117,28 +113,28 @@
+@@ -117,28 +113,28 @@ func TestRouterStates(t *testing.T) {
  ip route add 100.100.100.100/32 dev tailscale0 table 52` + basic +
  				`v4/filter/FORWARD -j ts-forward
  v4/filter/INPUT -j ts-input
@@ -288,7 +299,7 @@
  `,
  		},
  		{
-@@ -158,26 +154,26 @@
+@@ -158,26 +154,26 @@ func TestRouterStates(t *testing.T) {
  ip route add 100.100.100.100/32 dev tailscale0 table 52` + basic +
  				`v4/filter/FORWARD -j ts-forward
  v4/filter/INPUT -j ts-input
@@ -325,7 +336,7 @@
  `,
  		},
  		{
-@@ -194,23 +190,23 @@
+@@ -194,23 +190,23 @@ func TestRouterStates(t *testing.T) {
  ip route add 100.100.100.100/32 dev tailscale0 table 52` + basic +
  				`v4/filter/FORWARD -j ts-forward
  v4/filter/INPUT -j ts-input
@@ -357,7 +368,7 @@
  v6/nat/POSTROUTING -j ts-postrouting
  `,
  		},
-@@ -231,23 +227,23 @@
+@@ -231,23 +227,23 @@ func TestRouterStates(t *testing.T) {
  ip route add 100.100.100.100/32 dev tailscale0 table 52` + basic +
  				`v4/filter/FORWARD -j ts-forward
  v4/filter/INPUT -j ts-input
@@ -389,7 +400,7 @@
  v6/nat/POSTROUTING -j ts-postrouting
  `,
  		},
-@@ -265,23 +261,23 @@
+@@ -265,23 +261,23 @@ func TestRouterStates(t *testing.T) {
  ip route add 100.100.100.100/32 dev tailscale0 table 52` + basic +
  				`v4/filter/FORWARD -j ts-forward
  v4/filter/INPUT -j ts-input
@@ -421,7 +432,7 @@
  v6/nat/POSTROUTING -j ts-postrouting
  `,
  		},
-@@ -298,15 +294,15 @@
+@@ -298,15 +294,15 @@ func TestRouterStates(t *testing.T) {
  ip addr add 100.101.102.104/10 dev tailscale0
  ip route add 10.0.0.0/8 dev tailscale0 table 52
  ip route add 100.100.100.100/32 dev tailscale0 table 52` + basic +
@@ -441,7 +452,7 @@
  v6/filter/ts-forward -o tailscale0 -j ACCEPT
  `,
  		},
-@@ -324,23 +320,23 @@
+@@ -324,23 +320,23 @@ func TestRouterStates(t *testing.T) {
  ip route add 100.100.100.100/32 dev tailscale0 table 52` + basic +
  				`v4/filter/FORWARD -j ts-forward
  v4/filter/INPUT -j ts-input
@@ -473,7 +484,7 @@
  v6/nat/POSTROUTING -j ts-postrouting
  `,
  		},
-@@ -360,23 +356,23 @@
+@@ -360,23 +356,23 @@ func TestRouterStates(t *testing.T) {
  ip route add throw 10.0.0.0/8 table 52` + basic +
  				`v4/filter/FORWARD -j ts-forward
  v4/filter/INPUT -j ts-input
@@ -505,7 +516,7 @@
  v6/nat/POSTROUTING -j ts-postrouting
  `,
  		},
-@@ -411,26 +407,26 @@
+@@ -411,26 +407,26 @@ func TestRouterStates(t *testing.T) {
  ip route add 100.100.100.100/32 dev tailscale0 table 52` + basic +
  				`v4/filter/FORWARD -j ts-forward
  v4/filter/INPUT -j ts-input
@@ -542,7 +553,7 @@
  `,
  		},
  		{
-@@ -448,26 +444,26 @@
+@@ -448,26 +444,26 @@ func TestRouterStates(t *testing.T) {
  ip route add 100.100.100.100/32 dev tailscale0 table 52` + basic +
  				`v4/filter/FORWARD -j ts-forward
  v4/filter/INPUT -j ts-input
@@ -579,7 +590,7 @@
  `,
  		},
  		{
-@@ -486,28 +482,28 @@
+@@ -486,28 +482,28 @@ func TestRouterStates(t *testing.T) {
  ip route add 100.100.100.100/32 dev tailscale0 table 52` + basic +
  				`v4/filter/FORWARD -j ts-forward
  v4/filter/INPUT -j ts-input
@@ -618,7 +629,7 @@
  `,
  		},
  	}
-@@ -523,18 +519,24 @@
+@@ -523,26 +519,32 @@ func TestRouterStates(t *testing.T) {
  
  	fake := NewFakeOS(t)
  	ht := health.NewTracker(bus)
@@ -638,16 +649,16 @@
  	if err := router.Up(); err != nil {
  		t.Fatalf("failed to up router: %v", err)
  	}
-+
+ 
 +	defer func() {
 +		if err := router.Close(); err != nil {
 +			t.Error(err)
 +		}
 +	}()
- 
++
  	testState := func(t *testing.T, i int) {
  		t.Helper()
-@@ -542,7 +544,7 @@
+ 		if err := router.Set(states[i].in); err != nil {
  			t.Fatalf("failed to set router config: %v", err)
  		}
  		got := fake.String()
@@ -656,7 +667,7 @@
  		if diff := cmp.Diff(got, want); diff != "" {
  			t.Fatalf("unexpected OS state (-got+want):\n%s", diff)
  		}
-@@ -938,7 +940,7 @@
+@@ -938,7 +940,7 @@ func (n *fakeIPTablesRunner) DelMagicsockPortRule(port uint16, network string) e
  func (n *fakeIPTablesRunner) AddConnmarkSaveRule() error {
  	n.addConnmarkSaveCalls++
  	// PREROUTING rule: restore mark from conntrack
@@ -665,7 +676,7 @@
  	for _, ipt := range []map[string][]string{n.ipt4, n.ipt6} {
  		if err := insertRule(n, ipt, "mangle/PREROUTING", prerouteRule); err != nil {
  			return err
-@@ -946,7 +948,7 @@
+@@ -946,7 +948,7 @@ func (n *fakeIPTablesRunner) AddConnmarkSaveRule() error {
  	}
  
  	// OUTPUT rule: save mark to conntrack for NEW connections
@@ -674,7 +685,7 @@
  	for _, ipt := range []map[string][]string{n.ipt4, n.ipt6} {
  		if err := insertRule(n, ipt, "mangle/OUTPUT", outputRule); err != nil {
  			return err
-@@ -956,12 +958,12 @@
+@@ -956,12 +958,12 @@ func (n *fakeIPTablesRunner) AddConnmarkSaveRule() error {
  }
  
  func (n *fakeIPTablesRunner) DelConnmarkSaveRule() error {
@@ -689,7 +700,7 @@
  	for _, ipt := range []map[string][]string{n.ipt4, n.ipt6} {
  		deleteRule(n, ipt, "mangle/OUTPUT", outputRule) // ignore errors
  	}
-@@ -1023,16 +1025,30 @@
+@@ -1023,18 +1025,32 @@ type fakeOS struct {
  	ips    []string
  	routes []string
  	rules  []string
@@ -698,43 +709,44 @@
  	// with using iptables or nftables, chose the simpler one.
  	nfr linuxfw.NetfilterRunner
  }
-+
+ 
 +// A stock kernel dump includes at least the main-table rule with a protocol
 +// attribute. The owned rule must not be installed into an untaggable dump.
 +var fakeKernelRule = magiskRuleEntry{priority: 32766, table: 254, protocol: 2, tagSupported: true}
- 
++
  func NewFakeOS(t *testing.T) *fakeOS {
  	return &fakeOS{
  		t:   t,
  		nfr: newIPTablesRunner(t),
--	}
 +		policy: &fakeMagiskRules{entries: map[int][]magiskRuleEntry{
 +			unix.AF_INET: {fakeKernelRule},
 +			unix.AF_INET6: {fakeKernelRule},
 +		}, owned: magiskTestEntry(t, unix.AF_INET)},
-+	}
-+}
-+
+ 	}
+ }
+ 
 +// Tests must never write host sysctls.
 +func (o *fakeOS) writeSysctl(key, value string) error {
 +	return nil
- }
- 
- var errExec = errors.New("execution failed")
-@@ -1055,6 +1071,12 @@
- 
- 	for _, rule := range o.rules {
- 		fmt.Fprintf(&b, "ip rule add %s\n", rule)
-+	}
++}
 +
+ var errExec = errors.New("execution failed")
+ 
+ func (o *fakeOS) String() string {
+@@ -1057,6 +1073,12 @@ func (o *fakeOS) String() string {
+ 		fmt.Fprintf(&b, "ip rule add %s\n", rule)
+ 	}
+ 
 +	for i, family := range []int{unix.AF_INET, unix.AF_INET6} {
 +		for _, rule := range o.policy.entries[family] {
 +			fmt.Fprintf(&b, "policy rule -%d priority %d table %d protocol %d exact %t\n", 4+2*i, rule.priority, rule.table, rule.protocol, rule.exact)
 +		}
- 	}
- 
++	}
++
  	var chains []string
-@@ -1124,7 +1146,7 @@
+ 	for chain := range o.nfr.(*fakeIPTablesRunner).ipt4 {
+ 		chains = append(chains, chain)
+@@ -1124,7 +1146,7 @@ func (o *fakeOS) run(args ...string) error {
  	case "route":
  		ls = &o.routes
  	case "rule":
@@ -743,7 +755,7 @@
  	default:
  		return unexpected()
  	}
-@@ -1279,23 +1301,37 @@
+@@ -1279,23 +1301,37 @@ func newLinuxRootTest(t *testing.T) (*linuxTest, *eventbus.Bus) {
  }
  
  func TestRuleDeletedEvent(t *testing.T) {
@@ -794,7 +806,7 @@
  }
  
  func TestDelRouteIdempotent(t *testing.T) {
-@@ -1327,32 +1363,42 @@
+@@ -1327,32 +1363,42 @@ func TestDelRouteIdempotent(t *testing.T) {
  }
  
  func TestAddRemoveRules(t *testing.T) {
@@ -811,6 +823,7 @@
 -		}
 -		rules, err := netlink.RuleList(netlink.FAMILY_ALL)
 -		if err != nil {
+-			t.Fatal(err)
 +	r, fake := newTestLinuxRouter(t)
 +	vendor := magiskRuleEntry{priority: 16000, table: 1003, tagSupported: true}
 +	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
@@ -821,13 +834,21 @@
 +		want := []magiskRuleEntry{vendor, fakeKernelRule}
 +		if wantOwned {
 +			want = append(want, fake.policy.owned)
-+		}
+ 		}
+-		for _, r := range rules {
+-			if r.Priority >= 5000 && r.Priority <= 5999 {
+-				t.Logf("Rule: %+v", r)
 +		for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
 +			if got := fake.policy.entries[family]; !slices.Equal(got, want) {
 +				t.Fatalf("family %d: got %v, want %v", family, got, want)
-+			}
-+		}
-+	}
+ 			}
+ 		}
+ 	}
+-
+-	step("init_del_and_add", r.addIPRules)
+-	step("dup_add", r.justAddIPRules)
+-	step("del", r.delIPRules)
+-	step("dup_del", r.delIPRules)
 +	check(true)
 +	before := fake.policy.changes
 +	if err := r.justAddIPRules(); err != nil {
@@ -839,19 +860,8 @@
 +	}
 +	for range 2 {
 +		if err := r.delIPRules(); err != nil {
- 			t.Fatal(err)
- 		}
--		for _, r := range rules {
--			if r.Priority >= 5000 && r.Priority <= 5999 {
--				t.Logf("Rule: %+v", r)
--			}
--		}
--	}
--
--	step("init_del_and_add", r.addIPRules)
--	step("dup_add", r.justAddIPRules)
--	step("del", r.delIPRules)
--	step("dup_del", r.delIPRules)
++			t.Fatal(err)
++		}
 +		check(false)
 +	}
 +	if err := r.addIPRules(); err != nil {
@@ -861,7 +871,7 @@
  }
  
  func TestDebugListLinks(t *testing.T) {
-@@ -1518,26 +1564,6 @@
+@@ -1518,26 +1564,6 @@ func TestCIDRDiff(t *testing.T) {
  	}
  }
  
@@ -888,7 +898,7 @@
  func TestIPRulesForUBNT(t *testing.T) {
  	// Override the global getDistroFunc
  	getDistroFunc = func() distro.Distro {
-@@ -1617,7 +1643,7 @@
+@@ -1617,7 +1643,7 @@ func TestSetSkipsNetfilterAddonsWhenSetupFails(t *testing.T) {
  
  	fake := NewFakeOS(t)
  	ht := health.NewTracker(bus)
@@ -897,20 +907,20 @@
  	if err != nil {
  		t.Fatalf("newUserspaceRouterAdvanced: %v", err)
  	}
-@@ -1656,6 +1682,12 @@
+@@ -1655,6 +1681,12 @@ func TestSetSkipsNetfilterAddonsWhenSetupFails(t *testing.T) {
+ // newTestLinuxRouter builds a linuxRouter backed by a fakeOS, brought up and
  // ready for Set, mirroring TestSetSkipsNetfilterAddonsWhenSetupFails.
  func newTestLinuxRouter(t *testing.T) (*linuxRouter, *fakeOS) {
- 	t.Helper()
++	t.Helper()
 +	r, fake, _ := newTestLinuxRouterWithBus(t)
 +	return r, fake
 +}
 +
 +func newTestLinuxRouterWithBus(t *testing.T) (*linuxRouter, *fakeOS, *eventbus.Bus) {
-+	t.Helper()
+ 	t.Helper()
  	bus := eventbus.New()
  	t.Cleanup(bus.Close)
- 	mon, err := netmon.New(bus, logger.Discard)
-@@ -1667,7 +1699,7 @@
+@@ -1667,7 +1699,7 @@ func newTestLinuxRouter(t *testing.T) (*linuxRouter, *fakeOS) {
  
  	fake := NewFakeOS(t)
  	ht := health.NewTracker(bus)
@@ -919,7 +929,7 @@
  	if err != nil {
  		t.Fatalf("newUserspaceRouterAdvanced: %v", err)
  	}
-@@ -1679,8 +1711,14 @@
+@@ -1679,8 +1711,14 @@ func newTestLinuxRouter(t *testing.T) (*linuxRouter, *fakeOS) {
  	if err := lr.Up(); err != nil {
  		t.Fatalf("Up: %v", err)
  	}
@@ -936,7 +946,7 @@
  }
  
  // TestSetRemovesOrphanedTailscaleAddrs verifies that Set removes Tailscale-range
-@@ -2112,3 +2150,63 @@
+@@ -2195,3 +2233,63 @@ func TestCleanUpOnlyTouchesTunInterface(t *testing.T) {
  		t.Errorf("non-Tailscale CGNAT addr on eth0 was wrongly removed; ips=%q", fake.ips)
  	}
  }

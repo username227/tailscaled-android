@@ -1,9 +1,9 @@
 # Checkpoint 2.7 — independent upstream source and dependency pinning
 
-**Status (2027-01-01): pinning and selection gate implemented, native CI
-pending.** The qualified 1.104.7 baseline remains active. Latest stable
-candidate 1.106.7 was checked and blocked by a patch conflict; it is not
-built, published or installed as part of this checkpoint.
+**Status (2027-01-01): independent 1.104.7 pin passed native CI; latest
+stable 1.106.7 candidate is rebased on a separate branch, with native CI
+and device qualification pending.** The integration branch retains the
+qualified 1.104.7 pin.
 
 ## Independent pin
 
@@ -20,14 +20,13 @@ reviewed upstream source/dependency pin:
   candidate already includes them, dropping them requires explicit review.
   No duplicate or incompatible inherited patch is silently skipped.
 
-The active v1.104.7 annotated tag resolves to
+The integration baseline v1.104.7 annotated tag resolves to
 `cbc74fe48ef1b1649f69a4d9a602319427e25102`. Its original source and vendor
 hashes are carried over unchanged from the qualified
 [pinned Nixpkgs recipe](https://github.com/NixOS/nixpkgs/blob/fdb172e03e6c52cf87946f380838e5ee65f4f856/pkgs/by-name/ta/tailscale/package.nix);
 go.mod/go.sum hashes were independently read from that exact cached Git
 commit. Nix now fetches the source by peeled commit and verifies its
-content. Native CI must confirm the same source hash is valid for the
-commit URL and realize the exact vendored dependencies.
+content. Native CI run [53196203905](https://github.com/username227/tailscaled-android/actions/runs/53196203905) passed using the independent pin.
 
 Nixpkgs remains locked to the current toolchain, build recipe, native
 iptables/rsync dependencies and check infrastructure. Its Tailscale
@@ -71,7 +70,32 @@ project patches were not attempted. This is a real conflict, not evidence
 that all later patches would conflict. The unqualified candidate source
 and Go hashes were not promoted or guessed. The new source needs a reviewed
 rebase, regression qualification and fresh source/vendor content hashes
-before eligibility. The independent pin deliberately preserves v1.104.7.
+before eligibility. The independent pin deliberately preserves v1.104.7
+on the integration branch.
+
+### Candidate rebase
+
+All 20 project patches and both netlink vendor patches now pass strict
+forward application without fuzz against the 1.106.7 source and the
+unchanged netlink revision. Five project patches (0001, 0007, 0010,
+0011 and 0019) required rebasing. The merged router changes retain the
+new upstream src_valid_mark opt-out and injectable sysctl writer; the
+firewall changes preserve the upstream IPv4-only fallback when IPv6
+backend initialization fails, alongside the Android-specific IPv6 filter
+probe and iptables lock timeout. Other patches remain byte-identical.
+Both former inherited base fixes are present: a6cffd0 is an ancestor;
+the empty supplementary-groups correction and its regression test are
+incorporated in the new source. The new recipe needs neither base patch.
+The candidate adds the upstream IPv6 initialization and empty-groups
+regression tests to the mandatory check phase.
+
+The candidate source/vendor hashes are taken from the exact
+[Nixpkgs 1.106.7 recipe](https://github.com/NixOS/nixpkgs/blob/11059ad89cac3bcc4be50a035eeceb52e0545eec/pkgs/by-name/ta/tailscale/package.nix).
+The source NAR hash and pristine go.mod/go.sum hashes were independently
+verified against the downloaded commit. The local environment could not
+fetch new Go modules, so native CI must verify the vendor hash and build
+against the unchanged locked toolchain. No candidate phone installation
+or promotion has occurred.
 
 ## Gates and later automation
 
@@ -99,7 +123,6 @@ before eligibility. The independent pin deliberately preserves v1.104.7.
   fake hash. No timer, release workflow, runtime updater or automatic
   promotion is implemented here.
 
-The explicit pin mechanism and candidate rejection are implemented. The
-active version is intentionally not the latest while the newer candidate
-is blocked. Native CI is needed to confirm commit-based fetching and
-the existing qualified build; actual latest-version migration remains open.
+The independent pin passed native CI on the integration branch. The
+rebased latest stable candidate remains separate until native CI and
+device qualification pass; promotion remains open.

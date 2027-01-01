@@ -1,5 +1,5 @@
 diff --git a/util/linuxfw/iptables.go b/util/linuxfw/iptables.go
-index 1668994..dbe5293 100644
+index 288cab8d866833438089718beea8294c075c2cd7..c3303bdb98428666fde885b269624bc3cf361713 100644
 --- a/util/linuxfw/iptables.go
 +++ b/util/linuxfw/iptables.go
 @@ -93,6 +93,7 @@ func newIPTablesRunner(logf logger.Logf) (*iptablesRunner, error) {
@@ -10,14 +10,15 @@ index 1668994..dbe5293 100644
  	supportsV6, supportsV6NAT, supportsV6Filter := false, false, false
  	v6err := CheckIPv6(logf)
  	ip6terr := checkIP6TablesExists()
-@@ -108,17 +109,17 @@ func newIPTablesRunner(logf logger.Logf) (*iptablesRunner, error) {
- 		if err != nil {
- 			return nil, err
+@@ -111,18 +112,18 @@ func newIPTablesRunner(logf logger.Logf) (*iptablesRunner, error) {
+ 			logf("disabling tunneled IPv6 due to ip6tables init failure: %v", err)
+ 		} else {
+ 			supportsV6 = true
+-			supportsV6Filter = checkSupportsV6Filter(ipt6, logf)
++			supportsV6Filter = checkSupportsV6Filter(ipt6, logf, android)
+ 			supportsV6NAT = checkSupportsV6NAT(ipt6, logf)
+ 			logf("netfilter running in iptables mode v6 = %v, v6filter = %v, v6nat = %v", supportsV6, supportsV6Filter, supportsV6NAT)
  		}
--		supportsV6Filter = checkSupportsV6Filter(ipt6, logf)
-+		supportsV6Filter = checkSupportsV6Filter(ipt6, logf, android)
- 		supportsV6NAT = checkSupportsV6NAT(ipt6, logf)
- 		logf("netfilter running in iptables mode v6 = %v, v6filter = %v, v6nat = %v", supportsV6, supportsV6Filter, supportsV6NAT)
  	}
  	return &iptablesRunner{
 -		ipt4:              ipt4,
@@ -35,7 +36,7 @@ index 1668994..dbe5293 100644
  }
  
  func isMagiskAndroid() bool {
-@@ -137,11 +138,11 @@ func isMagiskAndroid() bool {
+@@ -141,11 +142,11 @@ func isMagiskAndroid() bool {
  // limited local IPv6 support, and containers containing ip6tables, but do not
  // have kernel support for IPv6 filtering.
  // We will not set ip6tables rules in these instances.
@@ -49,7 +50,7 @@ index 1668994..dbe5293 100644
  	if filterListErr == nil {
  		return true
  	}
-@@ -149,6 +150,31 @@ func checkSupportsV6Filter(ipt *iptables.IPTables, logf logger.Logf) bool {
+@@ -153,6 +154,31 @@ func checkSupportsV6Filter(ipt *iptables.IPTables, logf logger.Logf) bool {
  	return false
  }
  
@@ -83,7 +84,7 @@ index 1668994..dbe5293 100644
  //
 diff --git a/util/linuxfw/magisk_ipv6_probe_test.go b/util/linuxfw/magisk_ipv6_probe_test.go
 new file mode 100644
-index 0000000..f8fccad
+index 0000000000000000000000000000000000000000..f8fccad3ad396c478931dece87ef047f15bbcb04
 --- /dev/null
 +++ b/util/linuxfw/magisk_ipv6_probe_test.go
 @@ -0,0 +1,56 @@

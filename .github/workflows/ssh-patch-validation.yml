@@ -1,7 +1,7 @@
 name: SSH patch validation
 on:
   push:
-    branches: [master, fix/ssh-root-lookup, fix/android-firewall-marks]
+    branches: [master, fix/ssh-root-lookup, fix/android-firewall-marks, candidate/tailscale-1.106.7]
   pull_request:
     branches: [master, fix/ssh-root-lookup, fix/android-firewall-marks]
   workflow_dispatch:

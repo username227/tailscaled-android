@@ -1,5 +1,6 @@
 diff --git a/net/androiddns/proxy.go b/net/androiddns/proxy.go
 new file mode 100644
+index 0000000000000000000000000000000000000000..fb1dc256883623bd5b2db09130ba6b48011d7e7a
 --- /dev/null
 +++ b/net/androiddns/proxy.go
 @@ -0,0 +1,178 @@
@@ -183,6 +184,7 @@ new file mode 100644
 +}
 diff --git a/net/androiddns/proxy_test.go b/net/androiddns/proxy_test.go
 new file mode 100644
+index 0000000000000000000000000000000000000000..b6422df238b83bc72bdbd2dbca9fc2458d3be715
 --- /dev/null
 +++ b/net/androiddns/proxy_test.go
 @@ -0,0 +1,136 @@
@@ -324,6 +326,7 @@ new file mode 100644
 +}
 diff --git a/net/dns/magisk_dns_linux.go b/net/dns/magisk_dns_linux.go
 new file mode 100644
+index 0000000000000000000000000000000000000000..e57739f365ac3cf4bb25d3202df50792a7c5068c
 --- /dev/null
 +++ b/net/dns/magisk_dns_linux.go
 @@ -0,0 +1,16 @@
@@ -345,6 +348,7 @@ new file mode 100644
 +}
 diff --git a/net/dns/magisk_dns_linux_test.go b/net/dns/magisk_dns_linux_test.go
 new file mode 100644
+index 0000000000000000000000000000000000000000..0ec6a83e11e4f2a0e3e8e2f5f9f69b766d359c0f
 --- /dev/null
 +++ b/net/dns/magisk_dns_linux_test.go
 @@ -0,0 +1,27 @@
@@ -376,6 +380,7 @@ new file mode 100644
 +	}
 +}
 diff --git a/net/dns/manager_linux.go b/net/dns/manager_linux.go
+index f3ce605a2f87f60e52b8da094c154de1a4872b72..1ad4507358a444330a9c6113ccd1b0156720a624 100644
 --- a/net/dns/manager_linux.go
 +++ b/net/dns/manager_linux.go
 @@ -18,6 +18,7 @@
@@ -386,7 +391,7 @@ diff --git a/net/dns/manager_linux.go b/net/dns/manager_linux.go
  	"tailscale.com/net/netaddr"
  	"tailscale.com/types/logger"
  	"tailscale.com/util/clientmetric"
-@@ -69,13 +70,11 @@
+@@ -69,13 +70,11 @@ func NewOSConfigurator(logf logger.Logf, health *health.Tracker, bus *eventbus.B
  		return NewNoopManager()
  	}
  
@@ -406,6 +411,7 @@ diff --git a/net/dns/manager_linux.go b/net/dns/manager_linux.go
  		return NewNoopManager()
  	}
 diff --git a/net/dns/resolver/forwarder.go b/net/dns/resolver/forwarder.go
+index 83a87ccbafd51e1a3716a8b0e3272876a6a4cbaf..ea02d9f7666adab9bc1eaca51474d4b851688b02 100644
 --- a/net/dns/resolver/forwarder.go
 +++ b/net/dns/resolver/forwarder.go
 @@ -31,6 +31,7 @@
@@ -416,11 +422,10 @@ diff --git a/net/dns/resolver/forwarder.go b/net/dns/resolver/forwarder.go
  	"tailscale.com/net/dns/publicdns"
  	"tailscale.com/net/dnscache"
  	"tailscale.com/net/neterror"
-@@ -688,6 +689,16 @@
- 		defer func() {
- 			f.logf("forwarder.send(%q, %d, %v, %d) from %v [%d] = %v, %v", rr.name.Addr, fq.txid, typ, len(domain), fq.src, id, len(ret), err)
+@@ -717,6 +718,16 @@ func (f *forwarder) send(ctx context.Context, fq *forwardQuery, rr resolverAndDe
+ 			f.logf("forwarder.send(%q, %d, %v, %d) from %v [%d] = %v, %v", rr.name.Addr, fq.txid, typ, len(domain), fq.src, id, n, err)
  		}()
-+	}
+ 	}
 +	if rr.name.Addr == androiddns.Endpoint {
 +		if !androiddns.Enabled() {
 +			return nil, errors.New("Android DNS proxy unavailable on this platform")
@@ -430,10 +435,12 @@ diff --git a/net/dns/resolver/forwarder.go b/net/dns/resolver/forwarder.go
 +			return nil, fmt.Errorf("%w: Android DNS proxy: %v", errServerFailure, err)
 +		}
 +		return checkResponseSizeAndSetTC(res, fq.packet, fq.family, f.logf), nil
- 	}
++	}
  	if strings.HasPrefix(rr.name.Addr, "http://") {
  		if !buildfeatures.HasPeerAPIClient {
+ 			return nil, feature.ErrUnavailable
 diff --git a/net/dnscache/dnscache.go b/net/dnscache/dnscache.go
+index 067c377770f50c759fc322cb4d1ec670e648b10e..8cb589ef95f4b78825e6c7e6b72a7ab3fea2e949 100644
 --- a/net/dnscache/dnscache.go
 +++ b/net/dnscache/dnscache.go
 @@ -23,6 +23,7 @@
@@ -444,7 +451,7 @@ diff --git a/net/dnscache/dnscache.go b/net/dnscache/dnscache.go
  	"tailscale.com/net/bakedroots"
  	"tailscale.com/net/netx"
  	"tailscale.com/syncs"
-@@ -82,7 +83,14 @@
+@@ -92,7 +93,14 @@
  var zaddr netip.Addr
  
  var single = &Resolver{
