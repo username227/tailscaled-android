@@ -30,6 +30,7 @@
           ./patches/0016-magisk-firewall-routing-recovery.patch
           ./patches/0017-magisk-ssh-localapi-security.patch
           ./patches/0018-magisk-android-hostinfo.patch
+          ./patches/0019-magisk-ipv6-filter-probe.patch
         ];
         patchFlags = [ "-p1" "--fuzz=0" "--forward" ];
         # Apply only to the main build's copied vendor tree, preserving vendorHash.

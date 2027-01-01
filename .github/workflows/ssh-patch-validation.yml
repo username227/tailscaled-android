@@ -12,7 +12,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Verify protected state filesystem
-        run: sudo sh tests/state-filesystem.sh module/prepare-state.sh
+        run: |
+          sudo sh tests/state-filesystem.sh module/prepare-state.sh
+          sudo apt-get update
+          sudo apt-get install -y mksh
+          sudo mksh tests/state-filesystem.sh module/prepare-state.sh
       - name: Check module shell syntax and SELinux policy invariants
         run: sh tests/selinux-policy.sh module
       - name: Verify lifecycle script invariants

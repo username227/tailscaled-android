@@ -23,6 +23,19 @@ The local CLI still displays Linux for the local node; Android-wide
 MagicDNS remains disabled pending its lifecycle review. Complete the
 remaining device qualification and existing roadmap requirements.
 
+On January 1, 2027, bidirectional IPv4 and IPv6, public connectivity,
+DNS, direct peer connections, live DERP traffic and Wi-Fi/cellular
+handoffs were verified. The graceful stop removed the tunnel and sockets,
+and restarting with Magisk BusyBox restored SSH and the original addresses.
+Two restart issues were identified: native Android shell permission
+arithmetic and the full-table IPv6 filter capability probe failing on
+Android vendor matches (quota2). The permission conversion now uses
+explicit octal parsing and passed the protected-state fixtures under both
+shells on the device. The IPv6 probe now checks only the INPUT and FORWARD
+chains on Android. Source-level regression tests passed; the rebuilt
+runtime still needs real-device verification of both firewall families
+after graceful restart. Keep checkpoint 1.25 open until that is done.
+
 ## Release architecture (planned)
 
 - **Module release:** Independent, monotonic Magisk module version and

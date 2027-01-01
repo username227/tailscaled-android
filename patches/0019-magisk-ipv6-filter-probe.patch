@@ -1,0 +1,145 @@
+diff --git a/util/linuxfw/iptables.go b/util/linuxfw/iptables.go
+index 1668994..dbe5293 100644
+--- a/util/linuxfw/iptables.go
++++ b/util/linuxfw/iptables.go
+@@ -93,6 +93,7 @@ func newIPTablesRunner(logf logger.Logf) (*iptablesRunner, error) {
+ 		return nil, err
+ 	}
+ 
++	android := isMagiskAndroid()
+ 	supportsV6, supportsV6NAT, supportsV6Filter := false, false, false
+ 	v6err := CheckIPv6(logf)
+ 	ip6terr := checkIP6TablesExists()
+@@ -108,17 +109,17 @@ func newIPTablesRunner(logf logger.Logf) (*iptablesRunner, error) {
+ 		if err != nil {
+ 			return nil, err
+ 		}
+-		supportsV6Filter = checkSupportsV6Filter(ipt6, logf)
++		supportsV6Filter = checkSupportsV6Filter(ipt6, logf, android)
+ 		supportsV6NAT = checkSupportsV6NAT(ipt6, logf)
+ 		logf("netfilter running in iptables mode v6 = %v, v6filter = %v, v6nat = %v", supportsV6, supportsV6Filter, supportsV6NAT)
+ 	}
+ 	return &iptablesRunner{
+-		ipt4:              ipt4,
+-		ipt6:              ipt6,
+-		v6Available:       supportsV6,
+-		v6NATAvailable:    supportsV6NAT,
+-		v6FilterAvailable: supportsV6Filter,
+-		preserveAndroidPolicy: isMagiskAndroid()}, nil
++		ipt4:                  ipt4,
++		ipt6:                  ipt6,
++		v6Available:           supportsV6,
++		v6NATAvailable:        supportsV6NAT,
++		v6FilterAvailable:     supportsV6Filter,
++		preserveAndroidPolicy: android}, nil
+ }
+ 
+ func isMagiskAndroid() bool {
+@@ -137,11 +138,11 @@ func isMagiskAndroid() bool {
+ // limited local IPv6 support, and containers containing ip6tables, but do not
+ // have kernel support for IPv6 filtering.
+ // We will not set ip6tables rules in these instances.
+-func checkSupportsV6Filter(ipt *iptables.IPTables, logf logger.Logf) bool {
++func checkSupportsV6Filter(ipt *iptables.IPTables, logf logger.Logf, android bool) bool {
+ 	if ipt == nil {
+ 		return false
+ 	}
+-	_, filterListErr := ipt.ListChains("filter")
++	filterListErr := probeIPv6Filter(ipt, android)
+ 	if filterListErr == nil {
+ 		return true
+ 	}
+@@ -149,6 +150,31 @@ func checkSupportsV6Filter(ipt *iptables.IPTables, logf logger.Logf) bool {
+ 	return false
+ }
+ 
++// ipv6FilterLister is the read-only subset used to probe filter support.
++type ipv6FilterLister interface {
++	ListChains(table string) ([]string, error)
++	List(table, chain string) ([]string, error)
++}
++
++func probeIPv6Filter(ipt ipv6FilterLister, android bool) error {
++	if !android {
++		_, err := ipt.ListChains("filter")
++		return err
++	}
++	// On Android the bundled legacy ip6tables can manipulate the built-in
++	// chains but cannot render vendor-specific matches (e.g. quota2) in
++	// unrelated Android chains. Listing the entire table misidentifies a
++	// supported kernel as lacking IPv6 filtering. Probe only the chains
++	// into which Tailscale installs its hooks. Fail if either is unavailable.
++	var errs []error
++	for _, chain := range []string{"INPUT", "FORWARD"} {
++		if _, err := ipt.List("filter", chain); err != nil {
++			errs = append(errs, fmt.Errorf("listing IPv6 filter/%s: %w", chain, err))
++		}
++	}
++	return errors.Join(errs...)
++}
++
+ // checkSupportsV6NAT returns whether the system has a "nat" table in the
+ // IPv6 netfilter stack.
+ //
+diff --git a/util/linuxfw/magisk_ipv6_probe_test.go b/util/linuxfw/magisk_ipv6_probe_test.go
+new file mode 100644
+index 0000000..f8fccad
+--- /dev/null
++++ b/util/linuxfw/magisk_ipv6_probe_test.go
+@@ -0,0 +1,56 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build linux && !ts_omit_iptables
++
++package linuxfw
++
++import (
++	"errors"
++	"reflect"
++	"testing"
++)
++
++type magiskIPv6ProbeFake struct {
++	calls  []string
++	broken map[string]error
++}
++
++func (f *magiskIPv6ProbeFake) ListChains(table string) ([]string, error) {
++	f.calls = append(f.calls, table)
++	return nil, f.broken[table]
++}
++
++func (f *magiskIPv6ProbeFake) List(table, chain string) ([]string, error) {
++	key := table + "/" + chain
++	f.calls = append(f.calls, key)
++	return nil, f.broken[key]
++}
++
++func TestMagiskIPv6FilterProbe(t *testing.T) {
++	vendorErr := errors.New("can't find library for match quota2")
++	for _, tc := range []struct {
++		name      string
++		android   bool
++		broken    map[string]error
++		wantErr   error
++		wantCalls []string
++	}{
++		{"Android unrelated vendor match", true, map[string]error{"filter": vendorErr}, nil, []string{"filter/INPUT", "filter/FORWARD"}},
++		{"Android missing INPUT", true, map[string]error{"filter/INPUT": vendorErr}, vendorErr, []string{"filter/INPUT", "filter/FORWARD"}},
++		{"Android missing FORWARD", true, map[string]error{"filter/FORWARD": vendorErr}, vendorErr, []string{"filter/INPUT", "filter/FORWARD"}},
++		{"Other Linux unchanged", false, map[string]error{"filter": vendorErr}, vendorErr, []string{"filter"}},
++		{"Other Linux supported", false, nil, nil, []string{"filter"}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			f := &magiskIPv6ProbeFake{broken: tc.broken}
++			err := probeIPv6Filter(f, tc.android)
++			if !errors.Is(err, tc.wantErr) {
++				t.Fatalf("probe error = %v, want %v", err, tc.wantErr)
++			}
++			if !reflect.DeepEqual(f.calls, tc.wantCalls) {
++				t.Fatalf("calls = %v, want %v", f.calls, tc.wantCalls)
++			}
++		})
++	}
++}
