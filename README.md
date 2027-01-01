@@ -10,6 +10,10 @@ tailscaled-magisk-1.104.7.zip
 
 All the magic is in [patches/](patches/), [flake.nix](flake.nix) and the [module startup scripts](module/).
 
+The development CI also builds and inspects the complete ZIP and runs isolated
+[package and lifecycle validation](docs/package-validation.md). Passing host
+checks does not establish compatibility on an enforcing Android device.
+
 Thank you to the blog [Full-Featured Tailscale on Android and Remote Unlocking](https://www.kxxt.dev/blog/full-tailscale-on-android-and-remote-unlocking/#patching-tailscale-for-android) for pointers on ip rules and netd fwmarks.
 
 ## Install

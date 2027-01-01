@@ -15,3 +15,13 @@ Run 20 passed all selected tests, including the five upstream SSH integration te
 Third expansion: add patch 0007, wiring a per-router policy backend and sysctl writer. Production still rejects the command-only backend and uses raw netlink and the real sysctl writer. Simulated router tests use a protocol-tag-capable kernel rule fixture; the expected Android marks, guarded connmark restore and policy identity replace desktop Linux fixtures. Run the upstream RouterStates, RuleDeletedEvent, AddRemoveRules, Set/address-orphan and cleanup helper tests. The former privileged RuleDeletedEvent and AddRemoveRules cases now exercise the actual router methods with simulated policy state, including assertions for preservation and restoration. Additional Magisk tests cover IPv6 change, duplicate Set, Close, delayed restoration after Close, and production command-backend refusal. The original privileged DelRouteIdempotent, live debug/feature probes, and UBNT-specific policy test remain outside this unprivileged Android-focused check phase. Real kernel and on-device verification are still outstanding.
 
 The explicit state directory, state-file precedence, ephemeral state and socket flags now exercise the daemon's actual flag registration and state resolver; the CLI's real root flag parser verifies explicit socket-only selection. These are parser/resolver tests, not an end-to-end daemon startup or device connection. This expansion must pass CI before checkpoint 1.8 can be accepted.
+
+## Checkpoint 1.24 — complete package CI gate
+
+All fork-specific `TestMagisk*` tests in the patched packages are now
+selected by prefix instead of maintaining a per-test allowlist, including
+the vendor netlink tests, with verbose output and bounded timeouts. The
+existing selected upstream suite and privileged LocalAPI host test are
+retained. The development workflow additionally builds and validates the
+full ZIP and its shipped hooks; see [package validation](package-validation.md)
+for the scope and explicit real-device limitations.

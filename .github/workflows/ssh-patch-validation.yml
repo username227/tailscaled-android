@@ -27,3 +27,27 @@ jobs:
           tests_path="$(nix build --no-update-lock-file --out-link result-magisk-tests --print-out-paths '.#packages.aarch64-linux.tailscaled^magiskTests')"
           test -x "$tests_path/ipnserver.test"
           sudo -- "$tests_path/ipnserver.test" -test.v -test.run '^TestMagiskLocalAPIRealUnixPeers$'
+      - name: Test package validator rejection paths
+        run: python3 tests/package-validator-selftest.py
+      - name: Build and validate the complete Magisk ZIP
+        id: module
+        run: |
+          module_path="$(nix build --no-update-lock-file --print-build-logs --out-link result-module --print-out-paths '.#packages.aarch64-linux.default')"
+          shopt -s nullglob
+          archives=("$module_path"/tailscaled-magisk-*.zip)
+          test "${#archives[@]}" -eq 1
+          python3 tests/package-validation.py "${archives[0]}" module --smoke
+          echo "zip=${archives[0]}" >> "$GITHUB_OUTPUT"
+      - name: Test packaged Magisk hooks in an isolated Android filesystem
+        env:
+          MAGISK_ZIP: ${{ steps.module.outputs.zip }}
+        run: |
+          shell_path="$(nix build --no-update-lock-file --out-link result-test-shell --print-out-paths '.#packages.aarch64-linux.magiskTestShell')"
+          test -x "$shell_path/bin/busybox"
+          sudo python3 tests/module-hooks.py "$MAGISK_ZIP" module "$shell_path/bin/busybox"
+      - name: Upload validated experimental module
+        uses: actions/upload-artifact@v4
+        with:
+          name: tailscaled-magisk-experimental
+          path: ${{ steps.module.outputs.zip }}
+          if-no-files-found: error

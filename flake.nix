@@ -30,13 +30,13 @@
           ./patches/0016-magisk-firewall-routing-recovery.patch
           ./patches/0017-magisk-ssh-localapi-security.patch
         ];
-        patchFlags = [ "-p1" "--fuzz=0" ];
+        patchFlags = [ "-p1" "--fuzz=0" "--forward" ];
         # Apply only to the main build's copied vendor tree, preserving vendorHash.
         postConfigure = (prev.postConfigure or "") + ''
           chmod u+w vendor/github.com/tailscale/netlink/nl
           chmod u+w vendor/github.com/tailscale/netlink/nl/nl_linux.go
-          patch -d vendor/github.com/tailscale/netlink -p1 --fuzz=0 < ${./patches/vendor-netlink-001-dump-safety.patch}
-          patch -d vendor/github.com/tailscale/netlink -p1 --fuzz=0 < ${./patches/vendor-netlink-002-routing-deadlines.patch}
+          patch -d vendor/github.com/tailscale/netlink -p1 --fuzz=0 --forward < ${./patches/vendor-netlink-001-dump-safety.patch}
+          patch -d vendor/github.com/tailscale/netlink -p1 --fuzz=0 --forward < ${./patches/vendor-netlink-002-routing-deadlines.patch}
         '';
         # Nixpkgs disables the full upstream suite; make our targeted
         # security regression tests mandatory for this module build.
@@ -47,21 +47,21 @@
         ];
         checkPhase = ''
           runHook preCheck
-          go test -count=1 -run '^TestMagiskNetlink' github.com/tailscale/netlink/nl
-          go test -count=1 -run '^TestMagiskAndroid' ./util/osuser ./ssh/tailssh
-          go test -count=1 -run '^(TestAddAndDelConnmarkSaveRule|TestMagiskFirewallMarks|TestMagiskFirewallAndroidPolicy|TestMagiskRejectNFTables|TestMagiskNFTablesCleanupDisabled)$' ./util/linuxfw
-          go test -count=1 -v -run '^TestMagiskFirewallConstructorFailure$' ./util/linuxfw
-          go test -count=1 -run '^TestMagiskPolicy' ./wgengine/router/osrouter
-          go test -count=1 -v -run '^TestMagiskFirewallInitLifecycle$' ./wgengine/router/osrouter
-          go test -count=1 -run '^TestMagiskPaths$' ./paths
+          # Always run every fork-specific test in these packages, not a
+          # fragile list of individual test names. Keep upstream regressions below.
+          go test -p 1 -count=1 -v -timeout=3m -run '^TestMagisk' \
+            github.com/tailscale/netlink/nl \
+            ./util/osuser ./ssh/tailssh ./util/linuxfw \
+            ./wgengine/router/osrouter ./paths ./cmd/tailscaled \
+            ./cmd/tailscale/cli ./net/netns ./net/netmon \
+            ./net/androiddns ./net/dns ./net/dns/resolver \
+            ./feature/androiddns ./feature/androidbin ./ipn/ipnserver
           go test -count=1 ./util/osuser
+          go test -count=1 -run '^TestAddAndDelConnmarkSaveRule$' ./util/linuxfw
           go test -count=1 -run '^(TestMatchRule|TestEvalSSHPolicy|TestAcceptEnvPair|TestPathFromPAMEnvLine|TestExpandDefaultPathTmpl|TestIsRootUser|TestMergeForwardedEnv|TestForwardedEnvSecretNotOnArgv|TestIncubatorEnvServerOnly|TestForwardedEnvFileRoundTrip|TestParseIncubatorArgsEnvFD|TestLoadForwardedEnvLegacyEncodedEnv|TestLoadForwardedEnvSanitizesPairs|TestRootExecEnvExcludesClientEnv|TestDirectExecRootFallbackRefused)$' ./ssh/tailssh
           go test -count=1 -run '^(TestAddAndDeleteChains|TestAddAndDeleteHooks|TestAddAndDeleteBase|TestAddAndDelLoopbackRule|TestAddAndDelSNATRule|TestEnsureSNATForDst_ipt|TestAddAndDelCGNATRules|TestDelLoopbackRuleMissing)$' ./util/linuxfw
           go test -count=1 -run '^(TestBusyboxParseVersion|TestCIDRDiff|TestUpdateMagicsockPortChange|TestGetV6AvailableNilNFR|TestOrphanedAddrs)$' ./wgengine/router/osrouter
           go test -count=1 -run '^(TestRouterStates|TestRuleDeletedEvent|TestAddRemoveRules|TestSetSkipsNetfilterAddonsWhenSetupFails|TestSetRemovesOrphanedTailscaleAddrs|TestSetRemovesOrphanWithNetfilter|TestSetInstallsLoopbackRuleForExistingAddr|TestSetOrphanScanGatedByAddrChange|TestSetOrphanScanNotRetriedOnDuplicateLocalAddrs|TestSetKeepsNonTailscaleAddrs|TestSetSkipsV6OrphansWhenV6Unavailable|TestSetSkipsV6WhenInterfaceV6Unusable|TestSetSnapshotsV6Usable|TestCleanUpRemovesAllTailscaleAddrs|TestCleanUpRemovesV6OrphanWithoutNetfilter|TestCleanUpKeepsNearRangeAddrs|TestCleanUpOnlyTouchesTunInterface)$' ./wgengine/router/osrouter
-          go test -count=1 -run '^TestMagiskStorage' ./cmd/tailscaled
-          go test -count=1 -v -timeout=2m -run '^TestMagiskLifecycle' ./cmd/tailscaled ./wgengine/router/osrouter
-          go test -count=1 -run '^TestMagiskSocketOverride$' ./cmd/tailscale/cli
           # Linux integration sessions otherwise use FHS paths absent in Nix.
           # Supply a usable shell only for the current sandbox account.
           # Preserve real getent behavior for every other account/database.
@@ -85,12 +85,9 @@
           command -v sleep
           command -v getent
           go test -count=1 -timeout=5m -run '^(TestSSHAuthFlow|TestSSHRecordingCancelsSessionsOnUploadFailure|TestMultipleRecorders|TestSSHRecordingNonInteractive|TestSSHSFTPRecording)$' ./ssh/tailssh
-          go test -count=1 -run '^(TestMagiskSocketMark|TestMagiskNetworkSocketControl|TestSocketMarkWorks)$' ./net/netns
-          go test -count=1 -run '^(TestMagiskPolicyRouteRequest|TestMagiskPolicyRouteResult|TestMagiskPolicyRouteChange|TestMagiskPolicyRuleNotifications|TestMagiskPolicyRuleWire|TestIgnoreDuplicateNEWADDR|TestGoogleCloudRunDefaultRouteInterface|TestExtremelyLongProcNetRoute|TestAwsAppRunnerDefaultRouteInterface)$' ./net/netmon
-          go test -count=1 -run '^TestMagiskDNS' ./net/androiddns ./net/dns ./net/dns/resolver
+          go test -count=1 -run '^TestSocketMarkWorks$' ./net/netns
+          go test -count=1 -run '^(TestIgnoreDuplicateNEWADDR|TestGoogleCloudRunDefaultRouteInterface|TestExtremelyLongProcNetRoute|TestAwsAppRunnerDefaultRouteInterface)$' ./net/netmon
           go test -count=1 -timeout=2m ./feature/androiddns
-          go test -count=1 -run '^TestMagiskCA' ./feature/androidbin
-          go test -count=1 -run '^TestMagiskLocalAPI' ./ipn/ipnserver
           # Keep privileged test executables out of the shipped daemon/module.
           mkdir -p "$magiskTests"
           go test -c -o "$magiskTests/ipnserver.test" ./ipn/ipnserver
@@ -122,7 +119,7 @@
         pname = "tailscaled-magisk";
         version = tailscaled.version;
         src = ./module;
-        nativeBuildInputs = [ pkgs.zip ];
+        nativeBuildInputs = [ pkgs.zip pkgs.python3 ];
 
         unpackPhase = ''
           cp -r $src source
@@ -152,15 +149,21 @@
 
         installPhase = ''
           mkdir $out
+          # Preserve executable installer/service entry points in the ZIP.
+          chmod 0755 META-INF/com/google/android/update-binary service.sh uninstall.sh
           find . -type f -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
           find . -type f | LC_ALL=C sort | \
             TZ=UTC zip -X -q -@ $out/tailscaled-magisk-$version.zip
+          # Validate the produced archive for every module build, not only CI.
+          python3 ${./tests/package-validation.py} "$out/tailscaled-magisk-$version.zip" ${./module}
         '';
       };
     in
     {
       packages.${system} = {
         inherit tailscaled iptables rsync;
+        # Test-only: real static shell/applets for the isolated hook fixture.
+        magiskTestShell = pkgs.pkgsStatic.busybox;
         default = module;
       };
     };

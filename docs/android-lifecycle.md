@@ -65,3 +65,13 @@ firewall activation and dual-stack Up rollback, and cleanup despite
 injected failures. The tests do not touch host iptables. Android SELinux,
 actual flock support on the device's filesystem, service removal behavior,
 actual kernel cleanup and migration remain unqualified on physical hardware.
+
+## Checkpoint 1.24 — packaged hook regression fixtures
+
+The installer refuses missing/symlinked binaries and aborts when setting
+permissions or creating aliases fails. The package-level chroot fixtures
+run the shipped scripts with a fake daemon, checking startup failure/retry,
+missing shared lock rejection, failed/successful scoped stop and
+preservation of the persistent state and lock inode. See
+[package validation](package-validation.md) for the scope; this does not
+replace Magisk or Android kernel qualification.
