@@ -26,3 +26,35 @@ The pinned netlink fork lacks UID-range and FRA_PROTOCOL fields in its Rule abst
 Reconciliation retains one exact rule, adds a missing rule, removes exact duplicates, and rechecks results. It handles IPv4 and IPv6 independently and removes owned IPv6 rules even if the tunnel loses IPv6. Startup cleanup and normal shutdown use the same ownership checks. Router rule restoration is serialized with its lifecycle mutex; configuration changes also reconcile policies. Cross-process races and interrupted kernel dumps are not fully covered by the pinned netlink library and are not treated as solved; checkpoint 1.14 and device testing remain necessary. Older untagged rules at priority 5270 or the reference device's 10998/10999/13001 rules are not automatically deleted; migration of an earlier table-52 rule requires a clean reboot or separately verified ownership. Do not delete Android rules simply because of a priority or mark resemblance.
 
 The targeted tests cover wire encoding/decoding (both families), inversion, unexpected UID/interface/protocol selectors, protocol-tag availability, collisions, every combination of zero to three existing owned rules per family, idempotence, IPv6 loss, failure/retry and cleanup. The existing upstream command-runner-based router tests are not part of the targeted Magisk check and will need adaptation to the netlink-only backend before qualification of the full router suite.
+
+## Checkpoint 1.22 — recovery and Android policy preservation
+
+On detected static Linux Android builds the Tailscale filter-chain allow targets
+are RETURN, not ACCEPT. The parent chain continues evaluating netd and vendor
+rules, including for inbound tunnel traffic, UDP transport and forwarded packets.
+Tailscale drop rules remain active; ordinary Linux tests retain the upstream
+ACCEPT behavior. This intentionally refuses to bypass Android filtering and
+may mean some features are blocked on a device until its normal Android policy
+permits them. No vendor rule or Android mark allocation is rewritten.
+
+SNAT, stateful filtering and port operations reconcile exact rules with
+retryable bookkeeping instead of claiming a partial change succeeded.
+An on/nodivert switch preserves the populated chains; a failed hook-only
+transition can be retried. Incomplete destructive removal must finish with
+netfilter off or controlled shutdown before reactivation. Cleanup attempts all
+supported families and removes exact duplicate jumps. Legacy iptables chains
+are populated before attaching hooks. These are not atomic transactions
+across iptables commands; the branch does not promise recovery from arbitrary
+external edits to its chains or complete protection during a failed transition.
+
+Policy preflight rejects any foreign rule referencing table 52 (including
+later priorities), checks both families before activation and checks actual
+table contents, not only rules. New unicast and throw routes carry local
+protocol tag 99; exclusive adds never overwrite a conflicting route. Existing
+untagged routes are refused, not adopted. Scoped startup/stop cleanup removes
+validated tagged routes rather than flushing the table. The tag is not an
+authentication boundary and there is no transaction with Android/netd.
+The provisional priority 17500 and mark mask remain unchanged. Device
+qualification must assess actual vendor mark writes and VPN/lockdown
+precedence and whether Android blocks permitted Tailscale traffic; clean reboot
+or independently verified migration is required for older untagged routes.

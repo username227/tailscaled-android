@@ -26,6 +26,7 @@
           ./patches/0013-firewall-initialization-safety.patch
           ./patches/0014-magisk-daemon-lifecycle.patch
           ./patches/0015-reuse-upstream-android-dns-and-ca.patch
+          ./patches/0016-magisk-firewall-routing-recovery.patch
         ];
         patchFlags = [ "-p1" "--fuzz=0" ];
         # Apply only to the main build's copied vendor tree, preserving vendorHash.
@@ -33,6 +34,7 @@
           chmod u+w vendor/github.com/tailscale/netlink/nl
           chmod u+w vendor/github.com/tailscale/netlink/nl/nl_linux.go
           patch -d vendor/github.com/tailscale/netlink -p1 --fuzz=0 < ${./patches/vendor-netlink-001-dump-safety.patch}
+          patch -d vendor/github.com/tailscale/netlink -p1 --fuzz=0 < ${./patches/vendor-netlink-002-routing-deadlines.patch}
         '';
         # Nixpkgs disables the full upstream suite; make our targeted
         # security regression tests mandatory for this module build.
@@ -45,7 +47,7 @@
           runHook preCheck
           go test -count=1 -run '^TestMagiskNetlink' github.com/tailscale/netlink/nl
           go test -count=1 -run '^TestMagiskAndroid' ./util/osuser ./ssh/tailssh
-          go test -count=1 -run '^(TestAddAndDelConnmarkSaveRule|TestMagiskFirewallMarks|TestMagiskRejectNFTables|TestMagiskNFTablesCleanupDisabled)$' ./util/linuxfw
+          go test -count=1 -run '^(TestAddAndDelConnmarkSaveRule|TestMagiskFirewallMarks|TestMagiskFirewallAndroidPolicy|TestMagiskRejectNFTables|TestMagiskNFTablesCleanupDisabled)$' ./util/linuxfw
           go test -count=1 -v -run '^TestMagiskFirewallConstructorFailure$' ./util/linuxfw
           go test -count=1 -run '^TestMagiskPolicy' ./wgengine/router/osrouter
           go test -count=1 -v -run '^TestMagiskFirewallInitLifecycle$' ./wgengine/router/osrouter
@@ -82,7 +84,7 @@
           command -v getent
           go test -count=1 -timeout=5m -run '^(TestSSHAuthFlow|TestSSHRecordingCancelsSessionsOnUploadFailure|TestMultipleRecorders|TestSSHRecordingNonInteractive|TestSSHSFTPRecording)$' ./ssh/tailssh
           go test -count=1 -run '^(TestMagiskSocketMark|TestMagiskNetworkSocketControl|TestSocketMarkWorks)$' ./net/netns
-          go test -count=1 -run '^(TestMagiskPolicyRouteRequest|TestMagiskPolicyRouteResult|TestMagiskPolicyRouteChange|TestMagiskPolicyRuleNotifications|TestIgnoreDuplicateNEWADDR|TestGoogleCloudRunDefaultRouteInterface|TestExtremelyLongProcNetRoute|TestAwsAppRunnerDefaultRouteInterface)$' ./net/netmon
+          go test -count=1 -run '^(TestMagiskPolicyRouteRequest|TestMagiskPolicyRouteResult|TestMagiskPolicyRouteChange|TestMagiskPolicyRuleNotifications|TestMagiskPolicyRuleWire|TestIgnoreDuplicateNEWADDR|TestGoogleCloudRunDefaultRouteInterface|TestExtremelyLongProcNetRoute|TestAwsAppRunnerDefaultRouteInterface)$' ./net/netmon
           go test -count=1 -run '^TestMagiskDNS' ./net/androiddns ./net/dns ./net/dns/resolver
           go test -count=1 -timeout=2m ./feature/androiddns
           go test -count=1 -run '^TestMagiskCA' ./feature/androidbin

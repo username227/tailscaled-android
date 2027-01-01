@@ -30,3 +30,16 @@ using simulated kernel responses. Live Android behavior, actual kernel
 permission/SELinux policy, shared-socket recovery and routing-table ownership
 are still subject to device qualification. As of checkpoint 1.21 the certificate-store regression tests run directly
 in the daemon derivation alongside the other Go package checks.
+
+## Checkpoint 1.22 — bounded I/O and notification parsing
+
+Routing requests have a single five-second monotonic I/O budget across send,
+receive, shared socket lock acquisition and permitted interrupted-dump retries.
+Use nonblocking I/O with polling rather than repeatedly resetting receive
+timeouts. Old sequence replies cannot certify a new dump; mutation requests
+are not replayed automatically. The marked route probes use fresh sockets
+for each family, and the event monitor invalidates the address duplicate
+cache after receive failure. Rule delete notifications decode real
+fib_rule_hdr/FRA attributes, avoiding interpretation as route attributes and
+truncation of extended Android table IDs. This is not a proof of recovery
+from arbitrary shared kernel-socket corruption or Android notification loss.

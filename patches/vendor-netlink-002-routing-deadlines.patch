@@ -1,0 +1,196 @@
+diff --git a/nl/magisk_netlink_test.go b/nl/magisk_netlink_test.go
+index fca9993..51c37d7 100644
+--- a/nl/magisk_netlink_test.go
++++ b/nl/magisk_netlink_test.go
+@@ -4,6 +4,7 @@ import (
+ 	"errors"
+ 	"syscall"
+ 	"testing"
++	"time"
+ 
+ 	"golang.org/x/sys/unix"
+ )
+@@ -161,3 +162,29 @@ func TestMagiskNetlinkRouteAttributes(t *testing.T) {
+ 		t.Fatalf("unterminated string: %q", got)
+ 	}
+ }
++
++func TestMagiskNetlinkDeadline(t *testing.T) {
++	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer unix.Close(fds[0])
++	defer unix.Close(fds[1])
++	start := time.Now()
++	if err := waitNetlink(fds[0], unix.POLLIN, start.Add(30*time.Millisecond)); !errors.Is(err, unix.ETIMEDOUT) {
++		t.Fatalf("idle poll did not time out: %v", err)
++	}
++	if time.Since(start) > time.Second {
++		t.Fatal("deadline was not bounded")
++	}
++	if _, err := unix.Write(fds[1], []byte{1}); err != nil {
++		t.Fatal(err)
++	}
++	if err := waitNetlink(fds[0], unix.POLLIN, time.Now().Add(time.Second)); err != nil {
++		t.Fatalf("ready socket failed: %v", err)
++	}
++	// Even queued data must not restart an expired budget.
++	if err := waitNetlink(fds[0], unix.POLLIN, time.Now().Add(-time.Second)); !errors.Is(err, unix.ETIMEDOUT) {
++		t.Fatalf("expired deadline accepted: %v", err)
++	}
++}
+diff --git a/nl/nl_linux.go b/nl/nl_linux.go
+index 374b977..1e426a3 100644
+--- a/nl/nl_linux.go
++++ b/nl/nl_linux.go
+@@ -10,6 +10,7 @@ import (
+ 	"sync"
+ 	"sync/atomic"
+ 	"syscall"
++	"time"
+ 	"unsafe"
+ 
+ 	"github.com/vishvananda/netns"
+@@ -413,8 +414,12 @@ func (req *NetlinkRequest) AddRawData(data []byte) {
+ func (req *NetlinkRequest) Execute(sockType int, resType uint16) ([][]byte, error) {
+ 	// A dump is a snapshot, not a mutation. Retry an interrupted snapshot
+ 	// on a fresh socket; never replay writes or requests on shared sockets.
++	var deadline time.Time
++	if sockType == unix.NETLINK_ROUTE {
++		deadline = time.Now().Add(5 * time.Second)
++	}
+ 	return req.retryDump(sockType, func() ([][]byte, error) {
+-		return req.execute(sockType, resType)
++		return req.execute(sockType, resType, deadline)
+ 	})
+ }
+ 
+@@ -443,7 +448,7 @@ func (req *NetlinkRequest) isRouteDump(sockType int) bool {
+ 	return false
+ }
+ 
+-func (req *NetlinkRequest) execute(sockType int, resType uint16) ([][]byte, error) {
++func (req *NetlinkRequest) execute(sockType int, resType uint16, deadline time.Time) ([][]byte, error) {
+ 	var (
+ 		s   *NetlinkSocket
+ 		err error
+@@ -472,11 +477,25 @@ func (req *NetlinkRequest) execute(sockType int, resType uint16) ([][]byte, erro
+ 		}
+ 
+ 	} else {
+-		s.Lock()
++		if deadline.IsZero() {
++			s.Lock()
++		} else {
++			for !s.TryLock() {
++				if time.Until(deadline) <= 0 {
++					return nil, unix.ETIMEDOUT
++				}
++				time.Sleep(time.Millisecond)
++			}
++		}
+ 		defer s.Unlock()
+ 	}
+ 
+-	if err := s.Send(req); err != nil {
++	if deadline.IsZero() {
++		err = s.Send(req)
++	} else {
++		err = s.sendDeadline(req, deadline)
++	}
++	if err != nil {
+ 		return nil, err
+ 	}
+ 
+@@ -485,7 +504,13 @@ func (req *NetlinkRequest) execute(sockType int, resType uint16) ([][]byte, erro
+ 		return nil, err
+ 	}
+ 
+-	return req.receiveResponses(s.Receive, pid, sharedSocket, resType, req.isRouteDump(sockType))
++	receive := s.Receive
++	if !deadline.IsZero() {
++		receive = func() ([]syscall.NetlinkMessage, *unix.SockaddrNetlink, error) {
++			return s.receiveDeadline(deadline)
++		}
++	}
++	return req.receiveResponses(receive, pid, sharedSocket, resType, req.isRouteDump(sockType))
+ }
+ 
+ func (req *NetlinkRequest) receiveResponses(receive func() ([]syscall.NetlinkMessage, *unix.SockaddrNetlink, error), pid uint32, sharedSocket bool, resType uint16, dump bool) ([][]byte, error) {
+@@ -719,14 +744,74 @@ func (s *NetlinkSocket) Send(request *NetlinkRequest) error {
+ 	return nil
+ }
+ 
++// waitNetlink bounds total elapsed time including EINTR and unrelated
++// datagrams rather than resetting SO_RCVTIMEO on every receive.
++func waitNetlink(fd int, events int16, deadline time.Time) error {
++	for {
++		if fd < 0 {
++			return unix.EBADF
++		}
++		remaining := time.Until(deadline)
++		if remaining <= 0 {
++			return unix.ETIMEDOUT
++		}
++		ms := int((remaining + time.Millisecond - 1) / time.Millisecond)
++		fds := []unix.PollFd{{Fd: int32(fd), Events: events}}
++		n, err := unix.Poll(fds, ms)
++		if err == unix.EINTR {
++			continue
++		}
++		if err != nil {
++			return err
++		}
++		if n == 0 {
++			return unix.ETIMEDOUT
++		}
++		if fds[0].Revents & unix.POLLNVAL != 0 {
++			return unix.EBADF
++		}
++		return nil
++	}
++}
++
++func (s *NetlinkSocket) sendDeadline(req *NetlinkRequest, deadline time.Time) error {
++	fd := s.GetFd()
++	data := req.Serialize()
++	for {
++		if err := waitNetlink(fd, unix.POLLOUT, deadline); err != nil {
++			return err
++		}
++		err := unix.Sendto(fd, data, unix.MSG_DONTWAIT, &s.lsa)
++		if err != unix.EINTR && err != unix.EAGAIN {
++			return err
++		}
++	}
++}
++
++func (s *NetlinkSocket) receiveDeadline(deadline time.Time) ([]syscall.NetlinkMessage, *unix.SockaddrNetlink, error) {
++	for {
++		if err := waitNetlink(s.GetFd(), unix.POLLIN, deadline); err != nil {
++			return nil, nil, err
++		}
++		msg, from, err := s.receive(unix.MSG_DONTWAIT)
++		if err != unix.EINTR && err != unix.EAGAIN {
++			return msg, from, err
++		}
++	}
++}
++
+ func (s *NetlinkSocket) Receive() ([]syscall.NetlinkMessage, *unix.SockaddrNetlink, error) {
++	return s.receive(0)
++}
++
++func (s *NetlinkSocket) receive(recvFlags int) ([]syscall.NetlinkMessage, *unix.SockaddrNetlink, error) {
+ 	fd := int(atomic.LoadInt32(&s.fd))
+ 	if fd < 0 {
+ 		return nil, nil, fmt.Errorf("Receive called on a closed socket")
+ 	}
+ 	var fromAddr *unix.SockaddrNetlink
+ 	var rb [RECEIVE_BUFFER_SIZE]byte
+-	nr, _, flags, from, err := unix.Recvmsg(fd, rb[:], nil, 0)
++	nr, _, flags, from, err := unix.Recvmsg(fd, rb[:], nil, recvFlags)
+ 	if err != nil {
+ 		return nil, nil, err
+ 	}

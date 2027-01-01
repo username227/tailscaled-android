@@ -1,0 +1,1311 @@
+diff --git a/cmd/tailscaled/magisk_lifecycle_linux.go b/cmd/tailscaled/magisk_lifecycle_linux.go
+index 6e64eb1..7e1760b 100644
+--- a/cmd/tailscaled/magisk_lifecycle_linux.go
++++ b/cmd/tailscaled/magisk_lifecycle_linux.go
+@@ -325,7 +325,7 @@ func withMagiskLifecycle(stop, cleanup bool, runLocked func(context.Context) err
+ // Before any inherited chain cleanup, check for the older module's policy
+ // rules or DNS chain. Their ownership has not been established.
+ func magiskNetworkPreflight(ctx context.Context) error {
+-	if err := osrouter.MagiskPolicyPreflight(); err != nil {
++	if err := osrouter.MagiskPolicyPreflight(args.tunname); err != nil {
+ 		return fmt.Errorf("routing migration preflight: %w", err)
+ 	}
+ 	queryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+@@ -348,3 +348,5 @@ func checkLegacyMagicDNS(rules string) error {
+ 	}
+ 	return nil
+ }
++
++func magiskCleanupRoutes() error { return osrouter.MagiskCleanupOwnedRoutes(args.tunname) }
+diff --git a/cmd/tailscaled/magisk_lifecycle_other.go b/cmd/tailscaled/magisk_lifecycle_other.go
+index b79af68..a921bd8 100644
+--- a/cmd/tailscaled/magisk_lifecycle_other.go
++++ b/cmd/tailscaled/magisk_lifecycle_other.go
+@@ -18,3 +18,5 @@ func withMagiskLifecycle(stop, cleanup bool, runLocked func(context.Context) err
+ }
+ 
+ func magiskNetworkPreflight(context.Context) error { return nil }
++
++func magiskCleanupRoutes() error { return nil }
+diff --git a/cmd/tailscaled/tailscaled.go b/cmd/tailscaled/tailscaled.go
+index 7897b9f..e4eef08 100644
+--- a/cmd/tailscaled/tailscaled.go
++++ b/cmd/tailscaled/tailscaled.go
+@@ -579,6 +579,9 @@ func runLocked(ctx context.Context) (err error) {
+ 	// crashed, and would for example restore system DNS configuration.
+ 	dns.CleanUp(logf, netMon, sys.Bus.Get(), sys.HealthTracker.Get(), args.tunname)
+ 	router.CleanUp(logf, netMon, args.tunname)
++	if err := magiskCleanupRoutes(); err != nil {
++		return fmt.Errorf("removing owned routing table entries: %w", err)
++	}
+ 	// If the cleanUp flag was passed, then exit.
+ 	if args.cleanUp || args.magiskStop {
+ 		return nil
+@@ -593,6 +596,7 @@ func runLocked(ctx context.Context) (err error) {
+ 			}
+ 			dns.CleanUp(logf, netMon, sys.Bus.Get(), sys.HealthTracker.Get(), args.tunname)
+ 			router.CleanUp(logf, netMon, args.tunname)
++			err = errors.Join(err, magiskCleanupRoutes())
+ 		}()
+ 	}
+ 	if ctx.Err() != nil {
+diff --git a/net/netmon/magisk_policy_linux.go b/net/netmon/magisk_policy_linux.go
+index 6201bf6..cdd7cc2 100644
+--- a/net/netmon/magisk_policy_linux.go
++++ b/net/netmon/magisk_policy_linux.go
+@@ -105,12 +105,13 @@ func magiskRouteResult(msgs []netlink.Message, ifaceByIndex func(int) (*net.Inte
+ }
+ 
+ func magiskDefaultRoute() (d DefaultRouteDetails, err error) {
+-	c, err := netlink.Dial(unix.NETLINK_ROUTE, nil)
+-	if err != nil {
+-		return d, err
+-	}
+-	defer c.Close()
+ 	return magiskRouteSnapshot(func(dst netip.Addr) (magiskPolicyRoute, error) {
++		// A timed-out IPv4 request must not leave a stale reply for IPv6.
++		c, err := netlink.Dial(unix.NETLINK_ROUTE, nil)
++		if err != nil {
++			return magiskPolicyRoute{}, err
++		}
++		defer c.Close()
+ 		if err := c.SetDeadline(time.Now().Add(time.Second)); err != nil {
+ 			return magiskPolicyRoute{}, err
+ 		}
+diff --git a/net/netmon/magisk_policy_linux_test.go b/net/netmon/magisk_policy_linux_test.go
+index dd1aeb9..00c4780 100644
+--- a/net/netmon/magisk_policy_linux_test.go
++++ b/net/netmon/magisk_policy_linux_test.go
+@@ -175,3 +175,32 @@ func TestMagiskPolicyRuleNotifications(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestMagiskPolicyRuleWire(t *testing.T) {
++	header := make([]byte, 12)
++	header[0] = unix.AF_INET6
++	header[4] = 52
++	u32 := func(v uint32) []byte {
++		b := make([]byte, 4)
++		binary.NativeEndian.PutUint32(b, v)
++		return b
++	}
++	// Actual Android fib-rule selectors overlap unrelated RTA_* numbers.
++	attrs, err := netlink.MarshalAttributes([]netlink.Attribute{
++		{Type: unix.FRA_PRIORITY, Data: u32(17500)},
++		{Type: unix.FRA_TABLE, Data: u32(308)},
++		{Type: unix.FRA_UID_RANGE, Data: make([]byte, 8)},
++		{Type: unix.FRA_FWMASK, Data: u32(0x10000000)},
++		{Type: unix.FRA_IIFNAME, Data: []byte("wlan0\x00")},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	table, priority, err := magiskRuleNotification(append(header, attrs...))
++	if err != nil || table != 308 || priority != 17500 {
++		t.Fatalf("got table %d priority %d err %v", table, priority, err)
++	}
++	if _, _, err := magiskRuleNotification(header[:5]); err == nil {
++		t.Fatal("accepted truncated fib-rule header")
++	}
++}
+diff --git a/net/netmon/netmon_linux.go b/net/netmon/netmon_linux.go
+index b2d89bd..8873a6b 100644
+--- a/net/netmon/netmon_linux.go
++++ b/net/netmon/netmon_linux.go
+@@ -6,6 +6,8 @@
+ package netmon
+ 
+ import (
++	"encoding/binary"
++	"fmt"
+ 	"net"
+ 	"net/netip"
+ 	"time"
+@@ -94,6 +96,8 @@ func (c *nlConn) Receive() (message, error) {
+ 		var err error
+ 		c.buffered, err = c.conn.Receive()
+ 		if err != nil {
++			c.buffered = nil
++			clear(c.addrCache) // events may have been lost
+ 			return nil, err
+ 		}
+ 		if len(c.buffered) == 0 {
+@@ -238,22 +242,12 @@ func (c *nlConn) Receive() (message, error) {
+ 	case unix.RTM_DELRULE:
+ 		// For https://github.com/tailscale/tailscale/issues/1591 where
+ 		// systemd-networkd deletes our rules.
+-		var rmsg rtnetlink.RouteMessage
+-		err := rmsg.UnmarshalBinary(msg.Data)
++		table, priority, err := magiskRuleNotification(msg.Data)
+ 		if err != nil {
+ 			c.logf("ip rule deleted; failed to parse netlink message: %v", err)
+-		} else {
+-			c.logf("ip rule deleted: %+v", rmsg)
+-			// On `ip -4 rule del pref 5210 table main`, logs:
+-			// monitor: ip rule deleted: {Family:2 DstLength:0 SrcLength:0 Tos:0 Table:254 Protocol:0 Scope:0 Type:1 Flags:0 Attributes:{Dst:<nil> Src:<nil> Gateway:<nil> OutIface:0 Priority:5210 Table:254 Mark:4294967295 Expires:<nil> Metrics:<nil> Multipath:[]}}
+-		}
+-		rd := RuleDeleted{
+-			Table:    rmsg.Table,
+-			Priority: rmsg.Attributes.Priority,
+-		}
+-		c.rulesDeleted.Publish(rd)
+-		if debugNetlinkMessages() {
+-			c.logf("%+v", rd)
++		} else if table <= 255 {
++			// Never truncate an extended Android table ID into table 52.
++			c.rulesDeleted.Publish(RuleDeleted{Table: uint8(table), Priority: priority})
+ 		}
+ 		return unspecifiedMessage{}, nil
+ 	case unix.RTM_NEWLINK, unix.RTM_DELLINK:
+@@ -266,6 +260,35 @@ func (c *nlConn) Receive() (message, error) {
+ 	}
+ }
+ 
++// fib_rule_hdr is not rtmsg: Android's FRA_UID_RANGE, FWMASK and
++// interface selectors must not be decoded as RTA_* attributes.
++func magiskRuleNotification(data []byte) (table, priority uint32, err error) {
++	if len(data) < 12 || (data[0] != unix.AF_INET && data[0] != unix.AF_INET6) {
++		return 0, 0, fmt.Errorf("invalid fib rule header")
++	}
++	table = uint32(data[4])
++	attrs, err := netlink.UnmarshalAttributes(data[12:])
++	if err != nil {
++		return 0, 0, err
++	}
++	foundPriority, foundTable := false, false
++	for _, a := range attrs {
++		switch a.Type {
++		case unix.FRA_PRIORITY:
++			if foundPriority || len(a.Data) != 4 {
++				return 0, 0, fmt.Errorf("malformed rule priority")
++			}
++			priority, foundPriority = binary.NativeEndian.Uint32(a.Data), true
++		case unix.FRA_TABLE:
++			if foundTable || len(a.Data) != 4 {
++				return 0, 0, fmt.Errorf("malformed rule table")
++			}
++			table, foundTable = binary.NativeEndian.Uint32(a.Data), true
++		}
++	}
++	return table, priority, nil
++}
++
+ func netaddrIP(std net.IP) netip.Addr {
+ 	ip, _ := netip.AddrFromSlice(std)
+ 	return ip.Unmap()
+diff --git a/util/linuxfw/iptables.go b/util/linuxfw/iptables.go
+index 8f90bb9..1668994 100644
+--- a/util/linuxfw/iptables.go
++++ b/util/linuxfw/iptables.go
+@@ -11,6 +11,7 @@ import (
+ 	"fmt"
+ 	"os"
+ 	"os/exec"
++	"runtime"
+ 	"strings"
+ 	"unicode"
+ 
+@@ -116,7 +117,19 @@ func newIPTablesRunner(logf logger.Logf) (*iptablesRunner, error) {
+ 		ipt6:              ipt6,
+ 		v6Available:       supportsV6,
+ 		v6NATAvailable:    supportsV6NAT,
+-		v6FilterAvailable: supportsV6Filter}, nil
++		v6FilterAvailable: supportsV6Filter,
++		preserveAndroidPolicy: isMagiskAndroid()}, nil
++}
++
++func isMagiskAndroid() bool {
++	if runtime.GOOS != "linux" {
++		return false
++	}
++	if _, err := os.Stat("/dev/__properties__"); err == nil {
++		return true
++	}
++	_, err := os.Stat("/system/bin/netd")
++	return err == nil
+ }
+ 
+ // checkSupportsV6Filter returns whether the system has a "filter" table in the
+diff --git a/util/linuxfw/iptables_runner.go b/util/linuxfw/iptables_runner.go
+index f6a5e46..4f52404 100644
+--- a/util/linuxfw/iptables_runner.go
++++ b/util/linuxfw/iptables_runner.go
+@@ -44,8 +44,60 @@ type iptablesRunner struct {
+ 	v6Available       bool
+ 	v6NATAvailable    bool
+ 	v6FilterAvailable bool
++	// An Android allow must return to netd/vendor filter policy.
++	preserveAndroidPolicy bool
+ }
+ 
++func (i *iptablesRunner) allowTarget() string {
++	if i.preserveAndroidPolicy {
++		return "RETURN"
++	}
++	return "ACCEPT"
++}
++
++// Reconcile exact specifications, never positional deletes. This is safe
++// to retry after a partial dual-stack operation; concurrent external
++// writers are not covered by a multi-command transaction.
++func ensureIPTRule(ipt iptablesInterface, table, chain string, args []string, pos int) error {
++	exists, err := ipt.Exists(table, chain, args...)
++	if err != nil || exists {
++		return err
++	}
++	if pos > 0 {
++		return ipt.Insert(table, chain, pos, args...)
++	}
++	return ipt.Append(table, chain, args...)
++}
++
++func removeIPTRule(ipt iptablesInterface, table, chain string, args []string) error {
++	exists, err := ipt.Exists(table, chain, args...)
++	if isNotExistErrorNonNil(err) {
++		return nil
++	}
++	if err != nil || !exists {
++		return err
++	}
++	rules, err := ipt.List(table, chain)
++	if err != nil {
++		return err
++	}
++	for n := 0; exists && n < len(rules); n++ {
++		if err := ipt.Delete(table, chain, args...); err != nil {
++			return err
++		}
++		exists, err = ipt.Exists(table, chain, args...)
++		if err != nil {
++			return err
++		}
++	}
++	if exists {
++		return fmt.Errorf("rule remains in %s/%s after cleanup", table, chain)
++	}
++	return nil
++}
++
++func isNotExistErrorNonNil(err error) bool { return err != nil && isNotExistError(err) }
++
+ func checkIP6TablesExists() error {
+ 	// Some distros ship ip6tables separately from iptables.
+ 	if _, err := exec.LookPath("ip6tables"); err != nil {
+@@ -82,7 +134,7 @@ func (i *iptablesRunner) getIPTByAddr(addr netip.Addr) iptablesInterface {
+ // AddLoopbackRule adds an iptables rule to permit loopback traffic to
+ // a local Tailscale IP.
+ func (i *iptablesRunner) AddLoopbackRule(addr netip.Addr) error {
+-	if err := i.getIPTByAddr(addr).Insert("filter", "ts-input", 1, "-i", "lo", "-s", addr.String(), "-j", "ACCEPT"); err != nil {
++	if err := ensureIPTRule(i.getIPTByAddr(addr), "filter", "ts-input", []string{"-i", "lo", "-s", addr.String(), "-j", i.allowTarget()}, 1); err != nil {
+ 		return fmt.Errorf("adding loopback allow rule for %q: %w", addr, err)
+ 	}
+ 
+@@ -102,19 +154,8 @@ func tsChain(chain string) string {
+ // blocked by the absence of its loopback rule.
+ func (i *iptablesRunner) DelLoopbackRule(addr netip.Addr) error {
+ 	ipt := i.getIPTByAddr(addr)
+-	args := []string{"-i", "lo", "-s", addr.String(), "-j", "ACCEPT"}
+-	exists, err := ipt.Exists("filter", "ts-input", args...)
+-	if err != nil {
+-		return fmt.Errorf("checking loopback allow rule for %q: %w", addr, err)
+-	}
+-	if !exists {
+-		return nil
+-	}
+-	if err := ipt.Delete("filter", "ts-input", args...); err != nil {
+-		return fmt.Errorf("deleting loopback allow rule for %q: %w", addr, err)
+-	}
+-
+-	return nil
++	args := []string{"-i", "lo", "-s", addr.String(), "-j", i.allowTarget()}
++	return removeIPTRule(ipt, "filter", "ts-input", args)
+ }
+ 
+ // getTables gets the available iptablesInterface in iptables runner.
+@@ -130,7 +171,7 @@ func (i *iptablesRunner) getTables() []iptablesInterface {
+ // is returned.
+ func (i *iptablesRunner) getNATTables() []iptablesInterface {
+ 	if i.HasIPV6NAT() {
+-		return i.getTables()
++		return []iptablesInterface{i.ipt4, i.ipt6}
+ 	}
+ 	return []iptablesInterface{i.ipt4}
+ }
+@@ -228,7 +269,7 @@ func (i *iptablesRunner) AddBase(tunname string) error {
+ // supplemented by later calls to other helpers.
+ func (i *iptablesRunner) addBase4(tunname string) error {
+ 	// Explicitly allow all inbound traffic to the tun interface
+-	args := []string{"-i", tunname, "-j", "ACCEPT"}
++	args := []string{"-i", tunname, "-j", i.allowTarget()}
+ 	if err := i.ipt4.Append("filter", "ts-input", args...); err != nil {
+ 		return fmt.Errorf("adding %v in v4/filter/ts-input: %w", args, err)
+ 	}
+@@ -248,7 +289,7 @@ func (i *iptablesRunner) addBase4(tunname string) error {
+ 	if err := i.ipt4.Append("filter", "ts-forward", args...); err != nil {
+ 		return fmt.Errorf("adding %v in v4/filter/ts-forward: %w", args, err)
+ 	}
+-	args = []string{"-m", "mark", "--mark", subnetRouteMark + "/" + fwmarkMask, "-j", "ACCEPT"}
++	args = []string{"-m", "mark", "--mark", subnetRouteMark + "/" + fwmarkMask, "-j", i.allowTarget()}
+ 	if err := i.ipt4.Append("filter", "ts-forward", args...); err != nil {
+ 		return fmt.Errorf("adding %v in v4/filter/ts-forward: %w", args, err)
+ 	}
+@@ -256,7 +297,7 @@ func (i *iptablesRunner) addBase4(tunname string) error {
+ 	if err := i.ipt4.Append("filter", "ts-forward", args...); err != nil {
+ 		return fmt.Errorf("adding %v in v4/filter/ts-forward: %w", args, err)
+ 	}
+-	args = []string{"-o", tunname, "-j", "ACCEPT"}
++	args = []string{"-o", tunname, "-j", i.allowTarget()}
+ 	if err := i.ipt4.Append("filter", "ts-forward", args...); err != nil {
+ 		return fmt.Errorf("adding %v in v4/filter/ts-forward: %w", args, err)
+ 	}
+@@ -354,7 +395,7 @@ func (i *iptablesRunner) addBase6(tunname string) error {
+ 	// from tailscale0.
+ 
+ 	// Explicitly allow all other inbound traffic to the tun interface
+-	args := []string{"-i", tunname, "-j", "ACCEPT"}
++	args := []string{"-i", tunname, "-j", i.allowTarget()}
+ 	if err := i.ipt6.Append("filter", "ts-input", args...); err != nil {
+ 		return fmt.Errorf("adding %v in v6/filter/ts-input: %w", args, err)
+ 	}
+@@ -363,13 +404,13 @@ func (i *iptablesRunner) addBase6(tunname string) error {
+ 	if err := i.ipt6.Append("filter", "ts-forward", args...); err != nil {
+ 		return fmt.Errorf("adding %v in v6/filter/ts-forward: %w", args, err)
+ 	}
+-	args = []string{"-m", "mark", "--mark", subnetRouteMark + "/" + fwmarkMask, "-j", "ACCEPT"}
++	args = []string{"-m", "mark", "--mark", subnetRouteMark + "/" + fwmarkMask, "-j", i.allowTarget()}
+ 	if err := i.ipt6.Append("filter", "ts-forward", args...); err != nil {
+ 		return fmt.Errorf("adding %v in v6/filter/ts-forward: %w", args, err)
+ 	}
+ 	// TODO: drop forwarded traffic to tailscale0 from tailscale's ULA
+ 	// (see corresponding IPv4 CGNAT rule).
+-	args = []string{"-o", tunname, "-j", "ACCEPT"}
++	args = []string{"-o", tunname, "-j", i.allowTarget()}
+ 	if err := i.ipt6.Append("filter", "ts-forward", args...); err != nil {
+ 		return fmt.Errorf("adding %v in v6/filter/ts-forward: %w", args, err)
+ 	}
+@@ -379,22 +420,17 @@ func (i *iptablesRunner) addBase6(tunname string) error {
+ 
+ // DelChains removes the custom Tailscale chains from netfilter via iptables.
+ func (i *iptablesRunner) DelChains() error {
++	var errs []error
+ 	for _, ipt := range i.getTables() {
+-		if err := delChain(ipt, "filter", "ts-input"); err != nil {
+-			return err
+-		}
+-		if err := delChain(ipt, "filter", "ts-forward"); err != nil {
+-			return err
+-		}
++		errs = append(errs, delChain(ipt, "filter", "ts-input"))
++	}
++	for _, ipt := range i.getTables() {
++		errs = append(errs, delChain(ipt, "filter", "ts-forward"))
+ 	}
+-
+ 	for _, ipt := range i.getNATTables() {
+-		if err := delChain(ipt, "nat", "ts-postrouting"); err != nil {
+-			return err
+-		}
++		errs = append(errs, delChain(ipt, "nat", "ts-postrouting"))
+ 	}
+-
+-	return nil
++	return errors.Join(errs...)
+ }
+ 
+ // DelBase empties but does not remove custom Tailscale chains from
+@@ -432,45 +468,39 @@ func (i *iptablesRunner) DelBase() error {
+ // DelHooks deletes the calls to tailscale's netfilter chains
+ // in the relevant main netfilter chains.
+ func (i *iptablesRunner) DelHooks(logf logger.Logf) error {
++	var errs []error
+ 	for _, ipt := range i.getTables() {
+-		if err := delTSHook(ipt, "filter", "INPUT", logf); err != nil {
+-			return err
+-		}
+-		if err := delTSHook(ipt, "filter", "FORWARD", logf); err != nil {
+-			return err
+-		}
++		errs = append(errs, delTSHook(ipt, "filter", "INPUT", logf))
++	}
++	for _, ipt := range i.getTables() {
++		errs = append(errs, delTSHook(ipt, "filter", "FORWARD", logf))
+ 	}
+ 	for _, ipt := range i.getNATTables() {
+-		if err := delTSHook(ipt, "nat", "POSTROUTING", logf); err != nil {
+-			return err
+-		}
++		errs = append(errs, delTSHook(ipt, "nat", "POSTROUTING", logf))
+ 	}
+-
+-	return nil
++	return errors.Join(errs...)
+ }
+ 
+ // AddSNATRule adds a netfilter rule to SNAT traffic destined for
+ // local subnets.
+ func (i *iptablesRunner) AddSNATRule() error {
+ 	args := []string{"-m", "mark", "--mark", subnetRouteMark + "/" + fwmarkMask, "-j", "MASQUERADE"}
++	var errs []error
+ 	for _, ipt := range i.getNATTables() {
+-		if err := ipt.Append("nat", "ts-postrouting", args...); err != nil {
+-			return fmt.Errorf("adding %v in nat/ts-postrouting: %w", args, err)
+-		}
++		errs = append(errs, ensureIPTRule(ipt, "nat", "ts-postrouting", args, 0))
+ 	}
+-	return nil
++	return errors.Join(errs...)
+ }
+ 
+ // DelSNATRule removes the netfilter rule to SNAT traffic destined for
+ // local subnets. An error is returned if the rule does not exist.
+ func (i *iptablesRunner) DelSNATRule() error {
+ 	args := []string{"-m", "mark", "--mark", subnetRouteMark + "/" + fwmarkMask, "-j", "MASQUERADE"}
++	var errs []error
+ 	for _, ipt := range i.getNATTables() {
+-		if err := ipt.Delete("nat", "ts-postrouting", args...); err != nil {
+-			return fmt.Errorf("deleting %v in nat/ts-postrouting: %w", args, err)
+-		}
++		errs = append(errs, removeIPTRule(ipt, "nat", "ts-postrouting", args))
+ 	}
+-	return nil
++	return errors.Join(errs...)
+ }
+ 
+ func statefulRuleArgs(tunname string) []string {
+@@ -502,36 +532,40 @@ func (i *iptablesRunner) AddStatefulRule(tunname string) error {
+ 	// Tailscale from other hosts on the same network segment; we drop
+ 	// INVALID packets as well.
+ 	args := statefulRuleArgs(tunname)
++	var errs []error
+ 	for _, ipt := range i.getTables() {
+ 		// First, find the final "accept" rule.
+ 		rules, err := ipt.List("filter", "ts-forward")
+ 		if err != nil {
+-			return fmt.Errorf("listing rules in filter/ts-forward: %w", err)
++			errs = append(errs, fmt.Errorf("listing rules in filter/ts-forward: %w", err))
++			continue
+ 		}
+-		want := fmt.Sprintf("-A %s -o %s -j ACCEPT", "ts-forward", tunname)
++		want := fmt.Sprintf("-A %s -o %s -j %s", "ts-forward", tunname, i.allowTarget())
+ 
+ 		pos := slices.Index(rules, want)
+ 		if pos < 0 {
+-			return fmt.Errorf("couldn't find final ACCEPT rule in filter/ts-forward")
++			errs = append(errs, errors.New("could not find final allow rule in filter/ts-forward"))
++			continue
+ 		}
+ 
+-		if err := ipt.Insert("filter", "ts-forward", pos, args...); err != nil {
+-			return fmt.Errorf("adding %v in filter/ts-forward: %w", args, err)
++		if err := ensureIPTRule(ipt, "filter", "ts-forward", args, pos); err != nil {
++			errs = append(errs, fmt.Errorf("adding %v in filter/ts-forward: %w", args, err))
+ 		}
+ 	}
+-	return nil
++	return errors.Join(errs...)
+ }
+ 
+ // DelStatefulRule removes the netfilter rule for stateful packet filtering
+ // using conntrack.
+ func (i *iptablesRunner) DelStatefulRule(tunname string) error {
+ 	args := statefulRuleArgs(tunname)
++	var errs []error
+ 	for _, ipt := range i.getTables() {
+-		if err := ipt.Delete("filter", "ts-forward", args...); err != nil {
+-			return fmt.Errorf("deleting %v in filter/ts-forward: %w", args, err)
++		if err := removeIPTRule(ipt, "filter", "ts-forward", args); err != nil {
++			errs = append(errs, fmt.Errorf("deleting %v in filter/ts-forward: %w", args, err))
+ 		}
+ 	}
+-	return nil
++	return errors.Join(errs...)
+ }
+ 
+ // connmarkRules describes the exact rules owned by this build. Both the
+@@ -692,8 +726,9 @@ func (i *iptablesRunner) AddMagicsockPortRule(port uint16, network string) error
+ 	}
+ 
+ 	args := buildMagicsockPortRule(port)
++	args[len(args)-1] = i.allowTarget()
+ 
+-	if err := ipt.Append("filter", "ts-input", args...); err != nil {
++	if err := ensureIPTRule(ipt, "filter", "ts-input", args, 0); err != nil {
+ 		return fmt.Errorf("adding %v in filter/ts-input: %w", args, err)
+ 	}
+ 
+@@ -716,8 +751,9 @@ func (i *iptablesRunner) DelMagicsockPortRule(port uint16, network string) error
+ 	}
+ 
+ 	args := buildMagicsockPortRule(port)
++	args[len(args)-1] = i.allowTarget()
+ 
+-	if err := ipt.Delete("filter", "ts-input", args...); err != nil {
++	if err := removeIPTRule(ipt, "filter", "ts-input", args); err != nil {
+ 		return fmt.Errorf("removing %v in filter/ts-input: %w", args, err)
+ 	}
+ 
+@@ -757,7 +793,7 @@ func (i *iptablesRunner) AddExternalCGNATRules(mode CGNATMode, tunname string) e
+ 		return fmt.Errorf("build cgnat mode rule: %v", err)
+ 	}
+ 	for _, rule := range rules {
+-		if err := i.ipt4.Append("filter", "ts-input", rule...); err != nil {
++		if err := ensureIPTRule(i.ipt4, "filter", "ts-input", rule, 0); err != nil {
+ 			return fmt.Errorf("adding %v in v4/filter/ts-input: %w", rule, err)
+ 		}
+ 	}
+@@ -791,7 +827,7 @@ func (i *iptablesRunner) DelExternalCGNATRules(mode CGNATMode, tunname string) e
+ func delTSHook(ipt iptablesInterface, table, chain string, logf logger.Logf) error {
+ 	tsChain := tsChain(chain)
+ 	args := []string{"-j", tsChain}
+-	if err := ipt.Delete(table, chain, args...); err != nil && !isNotExistError(err) {
++	if err := removeIPTRule(ipt, table, chain, args); err != nil {
+ 		return fmt.Errorf("deleting %v in %s/%s: %v", args, table, chain, err)
+ 	}
+ 	return nil
+diff --git a/util/linuxfw/iptables_runner_test.go b/util/linuxfw/iptables_runner_test.go
+index 7750948..e75a001 100644
+--- a/util/linuxfw/iptables_runner_test.go
++++ b/util/linuxfw/iptables_runner_test.go
+@@ -767,3 +767,53 @@ func TestDelLoopbackRuleMissing(t *testing.T) {
+ 		t.Error("loopback rule still present after DelLoopbackRule")
+ 	}
+ }
++
++func TestMagiskFirewallAndroidPolicy(t *testing.T) {
++	r := newFakeIPTablesRunner()
++	r.preserveAndroidPolicy = true
++	if err := r.AddChains(); err != nil {
++		t.Fatal(err)
++	}
++	if err := r.AddBase("tailscale0"); err != nil {
++		t.Fatal(err)
++	}
++	for range 2 {
++		if err := r.AddSNATRule(); err != nil {
++			t.Fatal(err)
++		}
++		if err := r.AddLoopbackRule(netip.MustParseAddr("100.64.0.1")); err != nil {
++			t.Fatal(err)
++		}
++		if err := r.AddMagicsockPortRule(41641, "udp4"); err != nil {
++			t.Fatal(err)
++		}
++	}
++	for _, ipt := range r.getTables() {
++		for _, chain := range []string{"ts-input", "ts-forward"} {
++			rules, err := ipt.List("filter", chain)
++			if err != nil {
++				t.Fatal(err)
++			}
++			for _, rule := range rules {
++				if strings.Contains(rule, "-j ACCEPT") {
++					t.Fatalf("Android firewall bypass: %s", rule)
++				}
++			}
++		}
++		rules, err := ipt.List("nat", "ts-postrouting")
++		if err != nil {
++			t.Fatal(err)
++		}
++		if countConnmarkRules(rules, "ts-postrouting", []string{"-m", "mark", "--mark", subnetRouteMark + "/" + fwmarkMask, "-j", "MASQUERADE"}) != 1 {
++			t.Fatalf("non-idempotent SNAT: %v", rules)
++		}
++	}
++	for range 2 {
++		if err := r.DelSNATRule(); err != nil {
++			t.Fatal(err)
++		}
++		if err := r.DelMagicsockPortRule(41641, "udp4"); err != nil {
++			t.Fatal(err)
++		}
++	}
++}
+diff --git a/wgengine/router/osrouter/magisk_lifecycle_test.go b/wgengine/router/osrouter/magisk_lifecycle_test.go
+index 877df9e..fe30d6a 100644
+--- a/wgengine/router/osrouter/magisk_lifecycle_test.go
++++ b/wgengine/router/osrouter/magisk_lifecycle_test.go
+@@ -123,3 +123,59 @@ func TestMagiskLifecyclePolicyPreflight(t *testing.T) {
+ 		t.Fatal("preflight changed policy rules")
+ 	}
+ }
++
++// A failed operation must not certify the desired state or suppress retry.
++type failingMagiskAddons struct {
++	linuxfw.NetfilterRunner
++	fail bool
++}
++
++func (f *failingMagiskAddons) AddSNATRule() error {
++	if f.fail {
++		return errors.New("SNAT update failed")
++	}
++	return f.NetfilterRunner.AddSNATRule()
++}
++
++func (f *failingMagiskAddons) AddStatefulRule(tun string) error {
++	if f.fail {
++		return errors.New("stateful update failed")
++	}
++	return f.NetfilterRunner.AddStatefulRule(tun)
++}
++
++func TestMagiskLifecycleAddonRetry(t *testing.T) {
++	r, fake := newTestLinuxRouter(t)
++	nfr := &failingMagiskAddons{NetfilterRunner: fake.nfr, fail: true}
++	r.nfr = nfr
++	cfg := &Config{NetfilterMode: netfilterOn, SNATSubnetRoutes: true, StatefulFiltering: true}
++	if err := r.Set(cfg); err == nil || r.snatSubnetRoutes || r.statefulFiltering || !r.snatDirty || !r.statefulDirty {
++		t.Fatalf("partial addon failure was certified: %v", err)
++	}
++	nfr.fail = false
++	if err := r.Set(cfg); err != nil || !r.snatSubnetRoutes || !r.statefulFiltering || r.snatDirty || r.statefulDirty {
++		t.Fatalf("addon retry failed: %v", err)
++	}
++	cfg.NetfilterMode = netfilterNoDivert
++	if err := r.Set(cfg); err != nil {
++		t.Fatal(err)
++	}
++	cfg.NetfilterMode = netfilterOn
++	if err := r.Set(cfg); err != nil || !r.snatSubnetRoutes || !r.statefulFiltering {
++		t.Fatalf("hook transition lost active addons: %v", err)
++	}
++}
++
++func TestMagiskLifecycleCrossFamilyCollision(t *testing.T) {
++	r, fake := newTestLinuxRouter(t)
++	fake.policy.entries[unix.AF_INET6] = append(fake.policy.entries[unix.AF_INET6], magiskRuleEntry{priority: 31000, table: 52})
++	before := fake.String()
++	if err := r.Set(&Config{NetfilterMode: netfilterOn, Routes: mustCIDRs("100.64.0.0/10")}); err == nil {
++		t.Fatal("foreign table reference accepted")
++	}
++	if got := fake.String(); got != before {
++		t.Fatalf("changed kernel state before discovering collision: %s", got)
++	}
++	// Leave fixture clean for its Close.
++	fake.policy.entries[unix.AF_INET6] = fake.policy.entries[unix.AF_INET6][:len(fake.policy.entries[unix.AF_INET6])-1]
++}
+diff --git a/wgengine/router/osrouter/magisk_table_linux.go b/wgengine/router/osrouter/magisk_table_linux.go
+new file mode 100644
+index 0000000..193bf2f
+--- /dev/null
++++ b/wgengine/router/osrouter/magisk_table_linux.go
+@@ -0,0 +1,133 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build linux && !android
++
++package osrouter
++
++import (
++	"errors"
++	"fmt"
++	"net"
++	"net/netip"
++
++	"github.com/tailscale/netlink"
++	"go4.org/netipx"
++	"golang.org/x/sys/unix"
++)
++
++// The protocol is a local ownership marker, not proof against another
++// privileged process. Reject untagged routes rather than adopting them.
++func magiskOwnedRoute(rt netlink.Route, tunIndex, loIndex int) bool {
++	if rt.Table != tailscaleRouteTable.Num || rt.Protocol != magiskRuleProtocol ||
++		len(rt.Gw) != 0 || len(rt.Src) != 0 || len(rt.MultiPath) != 0 ||
++		rt.ILinkIndex != 0 || rt.NewDst != nil || rt.Encap != nil || rt.Via != nil ||
++		rt.MPLSDst != nil || rt.Tos != 0 || rt.Realm != 0 {
++		return false
++	}
++	switch rt.Type {
++	case unix.RTN_UNICAST:
++		return tunIndex != 0 && rt.LinkIndex == tunIndex
++	case unix.RTN_THROW:
++		// IPv6 kernels may report a special throw route with the loopback
++		// index even though no outgoing interface was specified on add.
++		return rt.LinkIndex == 0 || (loIndex != 0 && rt.LinkIndex == loIndex)
++	}
++	return false
++}
++
++func magiskTableRoutes(tun string) ([]netlink.Route, error) {
++	var ti, li int
++	if iface, err := net.InterfaceByName(tun); err == nil {
++		ti = iface.Index
++	}
++	if iface, err := net.InterfaceByName("lo"); err == nil {
++		li = iface.Index
++	}
++	var all []netlink.Route
++	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
++		routes, err := netlink.RouteListFiltered(family, &netlink.Route{Table: tailscaleRouteTable.Num}, netlink.RT_FILTER_TABLE)
++		if family == unix.AF_INET6 && (errors.Is(err, unix.EAFNOSUPPORT) || errors.Is(err, unix.EPROTONOSUPPORT)) {
++			continue
++		}
++		if err != nil {
++			return nil, fmt.Errorf("inspect table 52 family %d: %w", family, err)
++		}
++		for _, rt := range routes {
++			if !magiskOwnedRoute(rt, ti, li) {
++				return nil, fmt.Errorf("foreign route in table 52: %v; refusing adoption or replacement", rt)
++			}
++		}
++		all = append(all, routes...)
++	}
++	return all, nil
++}
++
++func magiskRoutePrefix(rt netlink.Route) (netip.Prefix, bool) {
++	if rt.Dst == nil {
++		switch rt.Family {
++		case unix.AF_INET:
++			return netip.PrefixFrom(netip.IPv4Unspecified(), 0), true
++		case unix.AF_INET6:
++			return netip.PrefixFrom(netip.IPv6Unspecified(), 0), true
++		default:
++			return netip.Prefix{}, false
++		}
++	}
++	ip, ok := netip.AddrFromSlice(rt.Dst.IP)
++	bits, total := rt.Dst.Mask.Size()
++	if total == 32 {
++		ip = ip.Unmap()
++	}
++	if !ok || total != ip.BitLen() {
++		return netip.Prefix{}, false
++	}
++	return netip.PrefixFrom(ip, bits).Masked(), true
++}
++
++// Exclusive add: never replace a foreign route even if it races preflight.
++func magiskAddRoute(tun string, rt netlink.Route, prefix netip.Prefix) error {
++	err := netlink.RouteAdd(&rt)
++	if !errors.Is(err, unix.EEXIST) {
++		return err
++	}
++	routes, listErr := magiskTableRoutes(tun)
++	if listErr != nil {
++		return listErr
++	}
++	for _, existing := range routes {
++		p, ok := magiskRoutePrefix(existing)
++		if ok && p == prefix.Masked() && existing.Type == rt.Type &&
++			(rt.Type == unix.RTN_THROW || existing.LinkIndex == rt.LinkIndex) {
++			return nil
++		}
++	}
++	return fmt.Errorf("route %v already exists but is not the requested owned route: %w", prefix, err)
++}
++
++// Clean only a fully validated table, including stale tagged throw routes.
++// No table-wide flush is used.
++func MagiskCleanupOwnedRoutes(tun string) error {
++	if tun == "userspace-networking" {
++		return nil
++	}
++	routes, err := magiskTableRoutes(tun)
++	if err != nil {
++		return err
++	}
++	var errs []error
++	for _, route := range routes {
++		prefix, ok := magiskRoutePrefix(route)
++		if !ok {
++			return errors.New("invalid owned route prefix")
++		}
++		rt := netlink.Route{
++			Dst: netipx.PrefixIPNet(prefix), Table: route.Table, Type: route.Type,
++			LinkIndex: route.LinkIndex, Priority: route.Priority, Protocol: route.Protocol,
++		}
++		if err := netlink.RouteDel(&rt); err != nil && !errors.Is(err, unix.ESRCH) && !errors.Is(err, unix.ENOENT) {
++			errs = append(errs, err)
++		}
++	}
++	return errors.Join(errs...)
++}
+diff --git a/wgengine/router/osrouter/magisk_table_linux_test.go b/wgengine/router/osrouter/magisk_table_linux_test.go
+new file mode 100644
+index 0000000..5b53838
+--- /dev/null
++++ b/wgengine/router/osrouter/magisk_table_linux_test.go
+@@ -0,0 +1,40 @@
++//go:build linux && !android
++
++package osrouter
++
++import (
++	"net"
++	"testing"
++
++	"github.com/tailscale/netlink"
++	"golang.org/x/sys/unix"
++)
++
++func TestMagiskPolicyTableOwnership(t *testing.T) {
++	own := netlink.Route{Table: 52, Protocol: 99, Type: unix.RTN_UNICAST, LinkIndex: 7}
++	if !magiskOwnedRoute(own, 7, 1) {
++		t.Fatal("tagged tunnel route not recognized")
++	}
++	for _, change := range []func(*netlink.Route){
++		func(r *netlink.Route) { r.Protocol = 0 },
++		func(r *netlink.Route) { r.LinkIndex = 8 },
++		func(r *netlink.Route) { r.Gw = net.ParseIP("192.0.2.1") },
++		func(r *netlink.Route) { r.Type = unix.RTN_BLACKHOLE },
++	} {
++		foreign := own
++		change(&foreign)
++		if magiskOwnedRoute(foreign, 7, 1) {
++			t.Fatalf("foreign route accepted: %+v", foreign)
++		}
++	}
++	for _, link := range []int{0, 1} {
++		rt := netlink.Route{Table: 52, Protocol: 99, Type: unix.RTN_THROW, LinkIndex: link}
++		if !magiskOwnedRoute(rt, 7, 1) {
++			t.Fatalf("owned throw rejected: %+v", rt)
++		}
++		rt.Protocol = 3
++		if magiskOwnedRoute(rt, 7, 1) {
++			t.Fatal("untagged throw adopted")
++		}
++	}
++}
+diff --git a/wgengine/router/osrouter/policy_magisk_linux.go b/wgengine/router/osrouter/policy_magisk_linux.go
+index d510ce1..e19aa29 100644
+--- a/wgengine/router/osrouter/policy_magisk_linux.go
++++ b/wgengine/router/osrouter/policy_magisk_linux.go
+@@ -178,8 +178,8 @@ func magiskRuleCount(entries []magiskRuleEntry, enable bool) (int, error) {
+ 			return 0, errors.New("ambiguous tagged policy rule; refusing changes")
+ 		case enable && e.priority == magiskRulePriority:
+ 			return 0, errors.New("policy priority occupied by another rule")
+-		case enable && e.priority < magiskRulePriority && e.table == uint32(tailscaleRouteTable.Num):
+-			return 0, errors.New("earlier rule references Tailscale table; refusing unsafe migration")
++		case enable && e.table == uint32(tailscaleRouteTable.Num):
++			return 0, errors.New("foreign rule references Tailscale table; refusing unsafe migration")
+ 		}
+ 	}
+ 	return count, nil
+@@ -247,6 +247,11 @@ func reconcileMagiskRule(ops magiskRuleOps, family int, enable bool) error {
+ }
+ 
+ func reconcileMagiskFamilies(ops magiskRuleOps, enable, enableV6 bool) error {
++	if enable {
++		if err := magiskPolicyPreflight(ops); err != nil {
++			return err
++		}
++	}
+ 	var errs []error
+ 	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
+ 		want := enable && (family == unix.AF_INET || enableV6)
+@@ -265,8 +270,12 @@ func reconcileMagiskFamilies(ops magiskRuleOps, enable, enableV6 bool) error {
+ // Refuse cleanup as well as startup when another policy could own table 52,
+ // or when the locally reserved priority is occupied. Only an exact tagged
+ // rule can be treated as ours. This is not a cross-process ownership proof.
+-func MagiskPolicyPreflight() error {
+-	return magiskPolicyPreflight(magiskNetlinkRules{})
++func MagiskPolicyPreflight(tun string) error {
++	if err := magiskPolicyPreflight(magiskNetlinkRules{}); err != nil {
++		return err
++	}
++	_, err := magiskTableRoutes(tun)
++	return err
+ }
+ 
+ func magiskPolicyPreflight(ops magiskRuleOps) error {
+diff --git a/wgengine/router/osrouter/router_linux.go b/wgengine/router/osrouter/router_linux.go
+index 5dfa9da..3b1de8b 100644
+--- a/wgengine/router/osrouter/router_linux.go
++++ b/wgengine/router/osrouter/router_linux.go
+@@ -111,14 +111,20 @@ type linuxRouter struct {
+ 	routes            map[netip.Prefix]bool
+ 	localRoutes       map[netip.Prefix]bool
+ 	snatSubnetRoutes  bool
++	snatDirty         bool
+ 	statefulFiltering bool
++	statefulDirty     bool
+ 	connmarkEnabled   bool // whether connmark rules are currently enabled
+ 	connmarkDirty     bool // an incomplete add or delete needs reconciliation
+ 	netfilterMode     preftype.NetfilterMode
+ 	netfilterDirty    bool // incomplete firewall mode transition
++	firewallRemovalPending bool // chains may have been partially removed
+ 	cgnatMode         linuxfw.CGNATMode
++	cgnatDirty        bool
+ 	magicsockPortV4   uint16
+ 	magicsockPortV6   uint16
++	magicsockPendingV4 uint16
++	magicsockPendingV6 uint16
+ }
+ 
+ func newUserspaceRouter(logf logger.Logf, tunDev tun.Device, netMon *netmon.Monitor, health *health.Tracker, bus *eventbus.Bus) (router.Router, error) {
+@@ -423,6 +429,7 @@ func (r *linuxRouter) Close() error {
+ 	if len(errs) == 0 {
+ 		r.netfilterMode = netfilterOff
+ 		r.netfilterDirty = false
++		r.firewallRemovalPending = false
+ 		r.connmarkEnabled = false
+ 		r.connmarkDirty = false
+ 		r.addrs = nil
+@@ -490,6 +497,16 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
+ 			return err
+ 		}
+ 	}
++	if !shuttingDown {
++		if err := magiskPolicyPreflight(r.policyRules); err != nil {
++			return err
++		}
++		if !r.useIPCommand() {
++			if _, err := magiskTableRoutes(r.tunname); err != nil {
++				return err
++			}
++		}
++	}
+ 	if err := r.setNetfilterModeLocked(cfg.NetfilterMode); err != nil {
+ 		// A failed initial activation must not be followed by address or
+ 		// route additions. Roll back any chains/hooks it partially created.
+@@ -549,6 +566,7 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
+ 				}
+ 				if err := r.delAddress(p); err != nil {
+ 					r.logf("router: removing stale address %v from %s failed: %v", p, r.tunname, err)
++					r.lastScanAddrs = nil // retry on the next Set
+ 					errs = append(errs, err)
+ 					continue
+ 				}
+@@ -560,35 +578,38 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
+ 		}
+ 	}
+ 
+-	// Ensure that the SNAT rule is added or removed as needed.
+-	switch {
+-	case cfg.SNATSubnetRoutes == r.snatSubnetRoutes:
+-		// state already correct, nothing to do.
+-	case cfg.SNATSubnetRoutes:
+-		if err := r.addSNATRule(); err != nil {
+-			errs = append(errs, err)
+-		}
+-	default:
+-		if err := r.delSNATRule(); err != nil {
+-			errs = append(errs, err)
+-		}
+-	}
+-	r.snatSubnetRoutes = cfg.SNATSubnetRoutes
+-
+-	// As above, for stateful filtering
+-	switch {
+-	case cfg.StatefulFiltering == r.statefulFiltering:
+-		// state already correct, nothing to do.
+-	case cfg.StatefulFiltering:
+-		if err := r.addStatefulRuleLocked(); err != nil {
+-			errs = append(errs, err)
++	// Don't certify a partial update, including when the next config reverses
++	// it. The concrete iptables helpers reconcile exact rules on retry.
++	if r.netfilterMode != netfilterOff {
++		if cfg.SNATSubnetRoutes != r.snatSubnetRoutes || r.snatDirty {
++			r.snatDirty = true
++			var err error
++			if cfg.SNATSubnetRoutes {
++				err = r.addSNATRule()
++			} else {
++				err = r.delSNATRule()
++			}
++			if err != nil {
++				errs = append(errs, err)
++			} else {
++				r.snatSubnetRoutes, r.snatDirty = cfg.SNATSubnetRoutes, false
++			}
+ 		}
+-	default:
+-		if err := r.delStatefulRuleLocked(); err != nil {
+-			errs = append(errs, err)
++		if cfg.StatefulFiltering != r.statefulFiltering || r.statefulDirty {
++			r.statefulDirty = true
++			var err error
++			if cfg.StatefulFiltering {
++				err = r.addStatefulRuleLocked()
++			} else {
++				err = r.delStatefulRuleLocked()
++			}
++			if err != nil {
++				errs = append(errs, err)
++			} else {
++				r.statefulFiltering, r.statefulDirty = cfg.StatefulFiltering, false
++			}
+ 		}
+ 	}
+-	r.statefulFiltering = cfg.StatefulFiltering
+ 	r.updateStatefulFilteringWithDockerWarning(cfg)
+ 
+ 	// Connmark rules for rp_filter compatibility.
+@@ -658,12 +679,20 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
+ // behavior for incoming non-Tailscale CGNAT packets.
+ // [linuxRouter.mu] must be held.
+ func (r *linuxRouter) setCGNATDropModeLocked(want linuxfw.CGNATMode) error {
+-	if want == r.cgnatMode {
++	if want == r.cgnatMode && !r.cgnatDirty {
+ 		return nil
+ 	}
+ 	// r.cgnatMode is empty at initial startup, before this function has been
+ 	// called for the first time. In that case, we can skip deleting old
+ 	// rules, because there aren't any.
++	if r.cgnatDirty {
++		if err := errors.Join(r.nfr.DelExternalCGNATRules(linuxfw.CGNATModeDrop, r.tunname),
++			r.nfr.DelExternalCGNATRules(linuxfw.CGNATModeReturn, r.tunname)); err != nil {
++			return err
++		}
++		r.cgnatMode = ""
++	}
++	r.cgnatDirty = true
+ 	if r.cgnatMode != "" {
+ 		err := r.nfr.DelExternalCGNATRules(r.cgnatMode, r.tunname)
+ 		if err != nil {
+@@ -678,6 +707,7 @@ func (r *linuxRouter) setCGNATDropModeLocked(want linuxfw.CGNATMode) error {
+ 		return fmt.Errorf("add new cgnat rules: %w", err)
+ 	}
+ 	r.cgnatMode = want
++	r.cgnatDirty = false
+ 	return nil
+ }
+ 
+@@ -767,23 +797,40 @@ func (r *linuxRouter) updateMagicsockPort(port uint16, network string) error {
+ 		return nil
+ 	}
+ 
+-	if *magicsockPort == port {
++	if r.netfilterDirty {
++		return errors.New("firewall transition incomplete; cannot change magicsock port")
++	}
++	pending := &r.magicsockPendingV4
++	if network == "udp6" {
++		pending = &r.magicsockPendingV6
++	}
++	if *pending != 0 {
++		if err := r.nfr.DelMagicsockPortRule(*pending, network); err != nil {
++			return err
++		}
++		*pending = 0
++		// The last recorded port rule may already have been deleted.
++		// Do not skip the reconciliation even when port is unchanged.
++	} else if *magicsockPort == port {
+ 		return nil
+ 	}
+ 
+ 	if *magicsockPort != 0 {
++		*pending = *magicsockPort
+ 		if err := r.nfr.DelMagicsockPortRule(*magicsockPort, network); err != nil {
+ 			return fmt.Errorf("del magicsock port rule: %w", err)
+ 		}
+ 	}
+ 
+ 	if port != 0 {
++		*pending = port
+ 		if err := r.nfr.AddMagicsockPortRule(port, network); err != nil {
+ 			return fmt.Errorf("add magicsock port rule: %w", err)
+ 		}
+ 	}
+ 
+ 	*magicsockPort = port
++	*pending = 0
+ 	return nil
+ }
+ 
+@@ -823,11 +870,28 @@ func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) error
+ 		}
+ 	}
+ 	if r.netfilterMode == mode {
+-		if r.netfilterDirty {
+-			return errors.New("incomplete active firewall transition; shutdown cleanup required")
++		if !r.netfilterDirty {
++			return nil
++		}
++		// Reconcile hooks when an active transition was interrupted.
++		// If chain removal was attempted, only complete cleanup is safe.
++		if mode == netfilterOn && !r.firewallRemovalPending {
++			if err := r.nfr.AddHooks(); err != nil {
++				return err
++			}
++		} else if mode == netfilterNoDivert && !r.firewallRemovalPending {
++			if err := r.nfr.DelHooks(r.logf); err != nil {
++				return err
++			}
++		} else {
++			return errors.New("incomplete firewall removal; switch off or stop before retry")
+ 		}
++		r.netfilterDirty = false
+ 		return nil
+ 	}
++	if r.firewallRemovalPending && mode != netfilterOff {
++		return errors.New("incomplete firewall removal; switch off or stop before retry")
++	}
+ 	r.netfilterDirty = true
+ 
+ 	// Depending on the netfilter mode we switch from and to, we may
+@@ -841,9 +905,10 @@ func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) error
+ 
+ 	switch mode {
+ 	case netfilterOff:
++		r.firewallRemovalPending = true
+ 		switch r.netfilterMode {
+ 		case netfilterNoDivert:
+-			if err := r.nfr.DelBase(); err != nil {
++			if err := r.nfr.DelHooks(r.logf); err != nil {
+ 				return err
+ 			}
+ 			if err := r.nfr.DelChains(); err != nil {
+@@ -853,14 +918,15 @@ func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) error
+ 			if err := r.nfr.DelHooks(r.logf); err != nil {
+ 				return err
+ 			}
+-			if err := r.nfr.DelBase(); err != nil {
+-				return err
+-			}
+ 			if err := r.nfr.DelChains(); err != nil {
+ 				return err
+ 			}
+ 		}
+-		r.snatSubnetRoutes = false
++		r.snatSubnetRoutes, r.snatDirty = false, false
++		r.statefulFiltering, r.statefulDirty = false, false
++		r.cgnatMode, r.cgnatDirty = "", false
++		r.firewallRemovalPending = false
++		r.magicsockPendingV4, r.magicsockPendingV6 = 0, 0
+ 	case netfilterNoDivert:
+ 		switch r.netfilterMode {
+ 		case netfilterOff:
+@@ -888,12 +954,8 @@ func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) error
+ 			}
+ 		}
+ 	case netfilterOn:
+-		// Because of bugs in old version of iptables-compat,
+-		// we can't add a "-j ts-forward" rule to FORWARD
+-		// while ts-forward contains an "-m mark" rule. But
+-		// we can add the row *before* populating ts-forward.
+-		// So we have to delBase, then add the hooks,
+-		// then re-addBase, just in case.
++		// This build uses legacy iptables only. Populate chains before
++		// attaching, and retain existing chains when switching from nodivert.
+ 		switch r.netfilterMode {
+ 		case netfilterOff:
+ 			reprocess = true
+@@ -903,10 +965,7 @@ func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) error
+ 			if err := r.nfr.DelBase(); err != nil {
+ 				return err
+ 			}
+-			// AddHooks adds the ts loopback rule.
+-			if err := r.nfr.AddHooks(); err != nil {
+-				return err
+-			}
++			// Populate legacy iptables chains before attaching their hooks.
+ 			// AddBase adds base ts rules
+ 			if err := r.nfr.AddBase(r.tunname); err != nil {
+ 				return err
+@@ -923,32 +982,27 @@ func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) error
+ 			}
+ 			r.snatSubnetRoutes = false
+ 		case netfilterNoDivert:
+-			reprocess = true
+-			if err := r.nfr.DelBase(); err != nil {
+-				return err
+-			}
++			// Legacy iptables allows attaching a populated chain. Do not
++			// flush live stateful, SNAT or loopback rules to attach hooks.
+ 			if err := r.nfr.AddHooks(); err != nil {
+ 				return err
+ 			}
+-			if err := r.nfr.AddBase(r.tunname); err != nil {
+-				return err
+-			}
+-			r.snatSubnetRoutes = false
+ 		}
+ 	default:
+ 		panic("unhandled netfilter mode")
+ 	}
+ 
+-	r.netfilterMode = mode
+-
+ 	if !reprocess {
++		r.netfilterMode = mode
+ 		r.netfilterDirty = false
+ 		return nil
+ 	}
+ 
+ 	for cidr := range r.addrs {
+-		if err := r.addLoopbackRule(cidr.Addr()); err != nil {
++		if !cidr.Addr().Is6() || r.nfr.HasIPV6Filter() {
++			if err := r.nfr.AddLoopbackRule(cidr.Addr()); err != nil {
+ 			return fmt.Errorf("error adding loopback rule: %w", err)
++			}
+ 		}
+ 	}
+ 
+@@ -966,6 +1020,12 @@ func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) error
+ 		}
+ 	}
+ 
++	if mode == netfilterOn {
++		if err := r.nfr.AddHooks(); err != nil {
++			return err
++		}
++	}
++	r.netfilterMode = mode
+ 	r.netfilterDirty = false
+ 	return nil
+ }
+@@ -1267,11 +1327,13 @@ func (r *linuxRouter) addRoute(cidr netip.Prefix) error {
+ 	if err != nil {
+ 		return err
+ 	}
+-	return netlink.RouteReplace(&netlink.Route{
++	return magiskAddRoute(r.tunname, netlink.Route{
+ 		LinkIndex: linkIndex,
+ 		Dst:       netipx.PrefixIPNet(cidr.Masked()),
+ 		Table:     r.routeTable(),
+-	})
++		Type:      unix.RTN_UNICAST,
++		Protocol:  magiskRuleProtocol,
++	}, cidr)
+ }
+ 
+ // addThrowRoute adds a throw route for the provided cidr.
+@@ -1288,11 +1350,12 @@ func (r *linuxRouter) addThrowRoute(cidr netip.Prefix) error {
+ 	if r.useIPCommand() {
+ 		return r.addRouteDef([]string{"throw", normalizeCIDR(cidr)}, cidr)
+ 	}
+-	err := netlink.RouteReplace(&netlink.Route{
++	err := magiskAddRoute(r.tunname, netlink.Route{
+ 		Dst:   netipx.PrefixIPNet(cidr.Masked()),
+ 		Table: tailscaleRouteTable.Num,
+ 		Type:  unix.RTN_THROW,
+-	})
++		Protocol: magiskRuleProtocol,
++	}, cidr)
+ 	if err != nil {
+ 		r.logf("THROW ERROR adding %v: %#v", cidr, err)
+ 	}
+@@ -1348,6 +1411,8 @@ func (r *linuxRouter) delRoute(cidr netip.Prefix) error {
+ 		LinkIndex: linkIndex,
+ 		Dst:       netipx.PrefixIPNet(cidr.Masked()),
+ 		Table:     r.routeTable(),
++		Type:      unix.RTN_UNICAST,
++		Protocol:  magiskRuleProtocol,
+ 	})
+ 	if errors.Is(err, errESRCH) {
+ 		// Didn't exist to begin with.
+@@ -1372,6 +1437,7 @@ func (r *linuxRouter) delThrowRoute(cidr netip.Prefix) error {
+ 		Dst:   netipx.PrefixIPNet(cidr.Masked()),
+ 		Table: r.routeTable(),
+ 		Type:  unix.RTN_THROW,
++		Protocol: magiskRuleProtocol,
+ 	})
+ 	if errors.Is(err, errESRCH) {
+ 		// Didn't exist to begin with.
+@@ -1649,6 +1715,11 @@ func (r *linuxRouter) justAddIPRules() error {
+ 	if !r.ipRuleAvailable || r.policyRules == nil {
+ 		return errors.New("Android Magisk policy routing requires netlink")
+ 	}
++	if !r.useIPCommand() {
++		if _, err := magiskTableRoutes(r.tunname); err != nil {
++			return err
++		}
++	}
+ 	return reconcileMagiskFamilies(r.policyRules, true, r.getV6Available())
+ }
+ 
