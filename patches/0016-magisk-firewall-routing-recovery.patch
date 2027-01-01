@@ -1309,3 +1309,21 @@ index 5dfa9da..3b1de8b 100644
  	return reconcileMagiskFamilies(r.policyRules, true, r.getV6Available())
  }
  
+diff --git a/util/linuxfw/fake.go b/util/linuxfw/fake.go
+index b902b93..60da71c 100644
+--- a/util/linuxfw/fake.go
++++ b/util/linuxfw/fake.go
+@@ -138,6 +138,12 @@ func NewFakeIPTablesRunner() NetfilterRunner {
+ 		v6Available = true
+ 	}
+ 
+-	iptr := &iptablesRunner{ipt4, ipt6, v6Available, v6Available, v6Available}
++	iptr := &iptablesRunner{
++		ipt4:              ipt4,
++		ipt6:              ipt6,
++		v6Available:       v6Available,
++		v6NATAvailable:    v6Available,
++		v6FilterAvailable: v6Available,
++	}
+ 	return iptr
+ }
