@@ -12,14 +12,17 @@ before publishing an **experimental CI artifact**, not a release:
 - Build the complete Magisk ZIP through the same default flake package as the
   normal module builder. All module builds (including outside this workflow)
   validate the actual archive with its version, exact file list, original
-  script bytes, CRCs, Unix modes, and three static little-endian AArch64 ELF
+  script bytes, CRCs, Unix modes, equality with the explicit upstream pin,
+  and three static little-endian AArch64 ELF
   executables. Absolute/traversal paths, duplicate or unexpected entries,
   symlinks, shared-library dependencies and missing binaries are refused.
   The validator itself has positive and negative metadata fixtures.
 - On the native ARM64 CI runner, run only the packaged daemon, CLI, iptables,
   ip6tables and rsync version queries, plus the checkpoint 2.5
   [utility capability and local rsync transfer checks](networking-utilities.md).
-  No real daemon or firewall changes on the runner; transfer fixtures are
+  The daemon and CLI must report the exact pinned version on their first
+  output line (not a substring match). No real daemon or firewall changes
+  on the runner; transfer fixtures are
   temporary local files, with no SSH or remote peers.
 - Run the packaged shell hooks in a disposable privileged chroot with a
   pinned static BusyBox and a realistic root/system-owned Android directory

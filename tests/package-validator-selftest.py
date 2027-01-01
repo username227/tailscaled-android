@@ -47,7 +47,7 @@ class ArchiveTests(unittest.TestCase):
                         "service.sh": (b"#!/system/bin/sh\n", 0o755)}
         self.entries.update({name: (elf(), 0o755) for name in validator["BINARIES"]})
 
-    def validate(self, *, duplicate=False, symlink=None):
+    def validate(self, *, duplicate=False, symlink=None, expected_version=None):
         with zipfile.ZipFile(self.archive, "w") as z:
             for name, (data, mode) in self.entries.items():
                 info = zipfile.ZipInfo(name)
@@ -60,10 +60,14 @@ class ArchiveTests(unittest.TestCase):
                         z.writestr(info, data)
         dest = self.root / "extracted"
         dest.mkdir(exist_ok=True)
-        validator["verify_archive"](self.archive, self.source, dest)
+        validator["verify_archive"](self.archive, self.source, dest, expected_version)
 
     def test_valid_metadata(self):
         self.validate()
+
+    def test_mismatched_pin_rejected(self):
+        with self.assertRaisesRegex(AssertionError, "does not match pinned"):
+            self.validate(expected_version="1.2.4")
 
     def test_wrong_architecture(self):
         self.entries[validator["BINARIES"][0]] = elf(machine=62), 0o755

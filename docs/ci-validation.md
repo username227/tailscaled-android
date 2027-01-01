@@ -1,7 +1,7 @@
 # Checkpoint 2.6 — strict patch applicability and CI validation
 
-**Status (2027-01-01): implemented and locally tested; native ARM64 CI
-qualification pending.** This is validation, not an automated updater or
+**Status (2027-01-01): complete.** Native ARM64 CI passed for commit
+`5d9be20` ([run 53192891346](https://github.com/username227/tailscaled-android/actions/runs/53192891346)). This is validation, not an automated updater or
 release workflow. The pinned upstream source and module version are
 unchanged. Checkpoint 2.5's expanded utility gate passed on run 53191033542.
 
@@ -81,7 +81,8 @@ failure with the Nix realization log.
   replacement for that.
 - Validated workflow YAML, trigger/permission structure, exact action
   commit pins, and explicit patch inventory. Nix is unavailable on the
-  local Arch machine, so native evaluation and compilation are pending.
+  local Arch machine, so native evaluation and compilation were performed
+  in the passing run 53192891346.
 
 The release/compliance and branch protection policy are still open
 requirements; no repository-level policy is changed during this checkpoint.

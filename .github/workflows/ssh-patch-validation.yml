@@ -33,8 +33,11 @@ jobs:
           evidence="$RUNNER_TEMP/tailscale-patch-evidence/source"
           mkdir -p "$evidence"
           python3 tests/patch-applicability-selftest.py 2>&1 | tee "$evidence/selftest.log"
+          python3 tests/upstream-pin-selftest.py 2>&1 | tee "$evidence/pin-selftest.log"
+          python3 tests/upstream-pin.py upstream/tailscale.json 2>&1 | tee "$evidence/pin.log"
           nix build --no-update-lock-file --print-build-logs --out-link result-source-patches \
             '.#packages.aarch64-linux.patchSourceManifest' 2>&1 | tee "$evidence/realize.log"
+          python3 tests/upstream-pin.py upstream/tailscale.json --manifest result-source-patches 2>&1 | tee "$evidence/source-pin.log"
           python3 tests/patch-applicability.py result-source-patches "$evidence"
       - name: Check ordered vendor patches against locked Go dependencies
         run: |
@@ -71,7 +74,8 @@ jobs:
           shopt -s nullglob
           archives=("$module_path"/tailscaled-magisk-*.zip)
           test "${#archives[@]}" -eq 1
-          python3 tests/package-validation.py "${archives[0]}" module --smoke
+          expected_version="$(python3 tests/upstream-pin.py upstream/tailscale.json --print-version)"
+          python3 tests/package-validation.py "${archives[0]}" module --smoke --expected-version "$expected_version"
           echo "zip=${archives[0]}" >> "$GITHUB_OUTPUT"
       - name: Test packaged Magisk hooks in an isolated Android filesystem
         env:
@@ -94,8 +98,8 @@ jobs:
           name: tailscaled-arm64-reproducibility
           path: ${{ runner.temp }}/tailscale-reproducibility
           if-no-files-found: error
-      - name: Verify the committed lock file was not modified
-        run: git diff --exit-code HEAD -- flake.lock
+      - name: Verify committed source and dependency pins were not modified
+        run: git diff --exit-code HEAD -- flake.lock upstream/tailscale.json
       - name: Upload validated experimental module
         if: ${{ success() && github.event_name != 'pull_request' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

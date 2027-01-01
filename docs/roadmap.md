@@ -72,8 +72,8 @@ remaining numbered checkpoints, not a parallel replacement roadmap.
 | 2.3 | Reproducible ARM64 builds | **Complete** — [native ARM64 rebuild gate passed](arm64-reproducibility.md) |
 | 2.4 | Android and 16 KiB page-size compatibility | **Complete** — [native CI and 4 KiB device smoke passed; 16 KiB runtime qualification untested](android-page-size.md) |
 | 2.5 | Networking utilities | **Complete** — [audit, device checks and expanded native package smoke passed](networking-utilities.md) |
-| 2.6 | GitHub Actions compilation and regression testing, including dedicated patch-applicability checks | In progress — [consolidated validation and dedicated patch gates; native CI pending](ci-validation.md) |
-| 2.7 | Latest stable Tailscale source and dependency pinning | Pending |
+| 2.6 | GitHub Actions compilation and regression testing, including dedicated patch-applicability checks | **Complete** — [consolidated validation and dedicated patch gates passed native CI](ci-validation.md) |
+| 2.7 | Latest stable Tailscale source and dependency pinning | In progress — [independent pin and stable-selection gate; CI pending, newer candidate blocked by patch conflict](upstream-pinning.md) |
 | 2.8 | Versioned Magisk ZIPs and independent runtime packaging/compatibility metadata | Pending |
 
 Phase 2 acceptance: CI can produce a validated installable Magisk module

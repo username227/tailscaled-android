@@ -38,6 +38,8 @@ def validate(manifest, report_dir):
         require(inputs["stage"] in ("source", "vendor-netlink"), "unknown patch stage")
         require(inputs.get("flags") == FLAGS, "unexpected patch flags")
         report["flags"] = FLAGS
+        if "upstream" in inputs:
+            report["upstream"] = inputs["upstream"]
         source = Path(inputs["source"])
         require(source.is_dir(), f"source directory missing: {source}")
         patches = inputs.get("patches")

@@ -58,10 +58,12 @@ def check_static_arm64(name, data):
           f"{min(load_alignments):#x}; 4/16 KiB ELF alignment and congruence verified")
 
 
-def verify_archive(archive, source, destination):
+def verify_archive(archive, source, destination, expected_version=None):
     match = re.fullmatch(r"tailscaled-magisk-([0-9][0-9A-Za-z.+-]*)\.zip", archive.name)
     require(match is not None, f"unexpected archive filename: {archive.name}")
     version = match[1]
+    require(expected_version is None or version == expected_version,
+            f"archive version {version} does not match pinned {expected_version}")
     expected = {p.relative_to(source).as_posix(): p for p in source.rglob("*") if p.is_file()}
     with zipfile.ZipFile(archive) as z:
         infos = z.infolist()
@@ -190,7 +192,11 @@ def smoke_versions(directory, version):
         ("rsync", ["--version"], "rsync"),
     ):
         output = query(name, args)
-        require(expected in output, f"{name}: unexpected version output: {output}")
+        if name in ("tailscaled", "tailscale"):
+            require(output.splitlines() and output.splitlines()[0].strip() == version,
+                    f"{name}: version does not exactly match pin {version}: {output}")
+        else:
+            require(expected in output, f"{name}: unexpected version output: {output}")
         print(f"{name}: {output.splitlines()[0]}")
     require(b"/system/etc/xtables.lock\x00" in (bin_dir / "xtables-legacy-multi").read_bytes(),
             "xtables: compiled Android shared lock path absent")
@@ -204,10 +210,11 @@ def main():
     parser.add_argument("archive", type=Path)
     parser.add_argument("module_source", type=Path)
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--expected-version")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="magisk-zip-") as tmp:
         directory = Path(tmp)
-        version = verify_archive(args.archive, args.module_source, directory)
+        version = verify_archive(args.archive, args.module_source, directory, args.expected_version)
         if args.smoke:
             smoke_versions(directory, version)
 

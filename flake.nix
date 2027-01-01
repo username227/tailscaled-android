@@ -8,6 +8,13 @@
       system = "aarch64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
 
+      # Independent upstream content pin; Nixpkgs supplies the toolchain
+      # and utilities, not the Tailscale release, source or vendor hashes.
+      upstreamPin = builtins.fromJSON (builtins.readFile ./upstream/tailscale.json);
+      basePatches = map (p: pkgs.fetchpatch2 {
+        url = "https://github.com/tailscale/tailscale/commit/${p.commit}.patch?full_index=1";
+        inherit (p) hash;
+      }) upstreamPin.basePatches;
       strictPatchFlags = [ "-p1" "--fuzz=0" "--forward" ];
       projectPatches = [
         ./patches/0001-linuxfw-relocate-fwmark-bits-for-netd.patch
@@ -38,8 +45,16 @@
 
       tailscaled = pkgs.pkgsStatic.tailscale.overrideAttrs (prev: {
         name = "tailscaled-android";
+        version = upstreamPin.version;
+        src = pkgs.fetchFromGitHub {
+          owner = "tailscale";
+          repo = "tailscale";
+          rev = upstreamPin.commit;
+          hash = upstreamPin.sourceHash;
+        };
+        vendorHash = upstreamPin.vendorHash;
         outputs = (prev.outputs or [ "out" ]) ++ [ "magiskTests" ];
-        patches = (prev.patches or [ ]) ++ projectPatches;
+        patches = basePatches ++ projectPatches;
         patchFlags = strictPatchFlags;
         # Apply only to the main build's copied vendor tree, preserving vendorHash.
         postConfigure = (prev.postConfigure or "") + ''
@@ -116,6 +131,7 @@
         builtins.toJSON {
           inherit stage source patches;
           version = tailscaled.version;
+          upstream = upstreamPin;
           flags = strictPatchFlags;
           nixpkgsRev = (builtins.fromJSON (builtins.readFile ./flake.lock)).nodes.nixpkgs.locked.rev;
         }
@@ -178,12 +194,15 @@
           find . -type f | LC_ALL=C sort | \
             TZ=UTC zip -X -q -@ $out/tailscaled-magisk-$version.zip
           # Validate the produced archive for every module build, not only CI.
-          python3 ${./tests/package-validation.py} "$out/tailscaled-magisk-$version.zip" ${./module}
+          python3 ${./tests/package-validation.py} "$out/tailscaled-magisk-$version.zip" ${./module} --expected-version ${upstreamPin.version}
         '';
       };
       patchInventory = builtins.filter (name: pkgs.lib.hasSuffix ".patch" name)
         (builtins.attrNames (builtins.readDir ./patches));
     in
+    assert upstreamPin.schema == 1 && upstreamPin.repository == "tailscale/tailscale";
+    assert builtins.match "[1-9][0-9]*[.][0-9]*[02468][.][0-9]+" upstreamPin.version != null;
+    assert upstreamPin.tag == "v${upstreamPin.version}" && builtins.match "[0-9a-f]{40}" upstreamPin.commit != null;
     assert pkgs.lib.sort builtins.lessThan (map builtins.baseNameOf (projectPatches ++ vendorNetlinkPatches)) == patchInventory;
     {
       packages.${system} = {
